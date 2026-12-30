@@ -1,0 +1,2012 @@
+import http from "node:http";
+import dgram from "node:dgram";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+import QRCode from "qrcode";
+import { renderDashboardHtml } from "./dashboard.mjs";
+import { isSupportedLanguage } from "./i18n.mjs";
+import {
+  generateRoomCredentials,
+  computeRoomAuthTag,
+  encryptEnvelope,
+  decryptEnvelope,
+} from "./e2e_crypto.mjs";
+import {
+  writeSystemClipboard,
+  readSystemClipboard,
+  triggerMediaAction,
+  openSafeUrlOnPc,
+  capturePcScreenJpeg,
+  openDropFolder,
+  lockPc,
+  sleepPc,
+  turnOffMonitor,
+  scheduleShutdownPc,
+  cancelShutdownPc,
+  ringPc,
+  stopRingPc,
+  showWindowsToast,
+  getSystemStats,
+  sendMouseMove,
+  sendMouseClick,
+  sendMouseScroll,
+  sendKeyboardText,
+  sendSpecialKey,
+  stopInputHelper,
+  listAudioSessions,
+  setAppAudioVolume,
+} from "./win_bridge.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const PROTOCOL_REV = 4;
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_CLOUD_FILE_BYTES = 1.4 * 1024 * 1024;
+const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_FAILED_PIN_ATTEMPTS = 5;
+const PIN_LOCKOUT_MS = 60 * 1000;
+const GUEST_TTL_MS = 5 * 60 * 1000;
+
+const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+const PKG_VERSION = (() => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+    return raw.version || "1.1.0";
+  } catch {
+    return "1.1.0";
+  }
+})();
+
+const FONT_FILES = {
+  "inter-400.woff2": path.join(__dirname, "node_modules/@fontsource/inter/files/inter-latin-400-normal.woff2"),
+  "inter-500.woff2": path.join(__dirname, "node_modules/@fontsource/inter/files/inter-latin-500-normal.woff2"),
+  "inter-600.woff2": path.join(__dirname, "node_modules/@fontsource/inter/files/inter-latin-600-normal.woff2"),
+  "inter-ext-400.woff2": path.join(__dirname, "node_modules/@fontsource/inter/files/inter-latin-ext-400-normal.woff2"),
+  "inter-ext-500.woff2": path.join(__dirname, "node_modules/@fontsource/inter/files/inter-latin-ext-500-normal.woff2"),
+  "inter-ext-600.woff2": path.join(__dirname, "node_modules/@fontsource/inter/files/inter-latin-ext-600-normal.woff2"),
+};
+
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy":
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'",
+};
+
+export function timingSafeEqualStr(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a)).digest();
+  const hb = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+export function sanitizeFilename(rawName) {
+  let base = path.basename(String(rawName || "")).replace(/\0/g, "");
+  base = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+  while (base.startsWith(".")) base = base.slice(1);
+  if (!base || base === "." || base === ".." || RESERVED_WIN_NAMES.test(base)) {
+    base = `drop-${Date.now()}.bin`;
+  }
+  if (base.length > 140) {
+    const ext = path.extname(base).slice(0, 16);
+    base = base.slice(0, 140 - ext.length) + ext;
+  }
+  return base;
+}
+
+export function resolveSafeChild(baseDir, fileName) {
+  const safe = sanitizeFilename(fileName);
+  const root = path.resolve(baseDir);
+  const target = path.resolve(root, safe);
+  if (!target.startsWith(root + path.sep)) {
+    throw new Error("Path traversal blocked");
+  }
+  return { safeName: safe, fullPath: target };
+}
+
+export function isLoopbackAddress(addr) {
+  const a = String(addr || "");
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+export function isValidHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function isValidRelayUrl(raw) {
+  if (!raw) return true;
+  try {
+    const u = new URL(String(raw).trim());
+    return u.protocol === "wss:" || u.protocol === "ws:";
+  } catch {
+    return false;
+  }
+}
+
+const OTP_CONTEXT_RE =
+  /(?:^|[^\p{L}\p{N}])(otp|code|kod|kodu|kodunuz|pin|verify|verification|təsdiq|tesdiq|doğrulama|dogrulama|код|подтвержд\p{L}*|2fa|passcode|login|giriş|giris|security|şifrə|sifre|one[- ]time|auth)(?:$|[^\p{L}\p{N}])/iu;
+
+/** Extracts a 4-8 digit OTP / 2FA verification code only when OTP context keywords are present. */
+export function extractOtpCode(title, body) {
+  const full = `${String(title || "")} ${String(body || "")}`.trim();
+  if (!full || !OTP_CONTEXT_RE.test(full)) return null;
+  // Strip currency amounts & URLs to avoid false matches
+  const cleaned = full.replace(/https?:\/\/\S+/g, " ").replace(/\b\d+[.,]\d+\s?(azn|usd|eur|try|rub|\$|€|₺)/gi, " ");
+  // Match G-123456 or standalone 4-8 digits (or 3-3 dashed like 482-910)
+  const gMatch = cleaned.match(/\bG-(\d{4,8})\b/);
+  if (gMatch) return gMatch[1];
+  const dashMatch = cleaned.match(/\b(\d{3})-(\d{3})\b/);
+  if (dashMatch) return `${dashMatch[1]}${dashMatch[2]}`;
+  const matches = cleaned.match(/(?<![\d+.-])\b(\d{4,8})\b(?![\d-]|(?:\.\d))/g);
+  if (!matches) return null;
+  for (const m of matches) {
+    if (/^(19\d\d|20[0-3]\d)$/.test(m)) continue; // skip calendar years
+    return m;
+  }
+  return null;
+}
+
+export function encodeWsTextFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x81, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+export function decodeWsFrames(buffer) {
+  const messages = [];
+  let offset = 0;
+
+  while (offset + 2 <= buffer.length) {
+    const b1 = buffer[offset];
+    const b2 = buffer[offset + 1];
+    const opcode = b1 & 0x0f;
+    const masked = (b2 & 0x80) !== 0;
+    let payloadLen = b2 & 0x7f;
+    let cursor = offset + 2;
+
+    if (payloadLen === 126) {
+      if (cursor + 2 > buffer.length) break;
+      payloadLen = buffer.readUInt16BE(cursor);
+      cursor += 2;
+    } else if (payloadLen === 127) {
+      if (cursor + 8 > buffer.length) break;
+      payloadLen = Number(buffer.readBigUInt64BE(cursor));
+      cursor += 8;
+    }
+
+    if (payloadLen > MAX_JSON_BYTES) {
+      return { messages: [{ opcode: 0x08, data: "" }], remaining: Buffer.alloc(0) };
+    }
+
+    const maskLen = masked ? 4 : 0;
+    if (cursor + maskLen + payloadLen > buffer.length) break;
+
+    let maskKey = null;
+    if (masked) {
+      maskKey = buffer.subarray(cursor, cursor + 4);
+      cursor += 4;
+    }
+
+    const raw = Buffer.from(buffer.subarray(cursor, cursor + payloadLen));
+    if (maskKey) {
+      for (let i = 0; i < raw.length; i++) {
+        raw[i] ^= maskKey[i % 4];
+      }
+    }
+
+    offset = cursor + payloadLen;
+    if (opcode === 0x08) {
+      messages.push({ opcode: 0x08, data: "" });
+    } else if (opcode === 0x01 || opcode === 0x09 || opcode === 0x0a) {
+      messages.push({ opcode, data: raw.toString("utf8") });
+    }
+  }
+
+  return { messages, remaining: buffer.subarray(offset) };
+}
+
+const VIRTUAL_IFACE_RE =
+  /vethernet|vmware|vmnet|virtualbox|vbox|wsl|hyper-v|docker|tailscale|zerotier|hamachi|loopback|tunnel|teredo|bluetooth|pseudo|npcap|vpn/i;
+const WIFI_IFACE_RE = /wi-?fi|wlan|wireless|беспровод|en0/i;
+const ETH_IFACE_RE = /ethernet|eth\d|enp|eno/i;
+
+function isPrivateIpv4(ip) {
+  return (
+    ip.startsWith("192.168.") ||
+    ip.startsWith("10.") ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)
+  );
+}
+
+export function getLanNetworkInfo() {
+  const nets = os.networkInterfaces();
+  const candidates = [];
+  for (const [name, list] of Object.entries(nets)) {
+    for (const net of list || []) {
+      if (net.family !== "IPv4" || net.internal) continue;
+      if (net.address.startsWith("169.254.")) continue;
+      let score = 0;
+      if (VIRTUAL_IFACE_RE.test(name)) score -= 1000;
+      if (WIFI_IFACE_RE.test(name)) score += 100;
+      else if (ETH_IFACE_RE.test(name)) score += 50;
+      if (isPrivateIpv4(net.address)) score += 20;
+      if (net.address.endsWith(".1")) score -= 10;
+      candidates.push({ name, address: net.address, mac: net.mac || "", score });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  const ip =
+    process.env.MINTU_HOST_IP && process.env.MINTU_HOST_IP.trim()
+      ? process.env.MINTU_HOST_IP.trim()
+      : (best?.address || "127.0.0.1");
+  const mac = best?.mac && best.mac !== "00:00:00:00:00:00" ? best.mac.toUpperCase() : "";
+  return { lanIp: ip, macAddress: mac };
+}
+
+export function getLanIpv4() {
+  return getLanNetworkInfo().lanIp;
+}
+
+export function generateQrSvg(text, bg = "#FFFFFF", fg = "#1D1D1F") {
+  const qr = QRCode.create(text, { errorCorrectionLevel: "M" });
+  const size = qr.modules.size;
+  const margin = 3;
+  const total = size + margin * 2;
+  let rects = "";
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (qr.modules.get(r, c)) {
+        rects += `<rect x="${c + margin}" y="${r + margin}" width="1" height="1" fill="${fg}"/>`;
+      }
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="${bg}"/>${rects}</svg>`;
+}
+
+function generatePin(digits = 6) {
+  const min = 10 ** (digits - 1);
+  const max = 10 ** digits;
+  return String(crypto.randomInt(min, max));
+}
+
+function loadOrCreateConfig(configPath, envRelayUrl) {
+  let saved = {};
+  if (configPath && fs.existsSync(configPath)) {
+    try {
+      saved = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    } catch {}
+  }
+  const creds = saved.roomId && saved.roomSecret ? saved : generateRoomCredentials();
+  const cfg = {
+    deviceId: saved.deviceId || crypto.randomUUID(),
+    roomId: creds.roomId,
+    roomSecret: creds.roomSecret,
+    relayUrl: envRelayUrl !== undefined ? envRelayUrl : (saved.relayUrl || ""),
+    autoClipboard: Boolean(saved.autoClipboard),
+    autoOtp: saved.autoOtp !== false,
+    theme: saved.theme === "dark" ? "dark" : "light",
+    lang: isSupportedLanguage(saved.lang) ? saved.lang : "en",
+  };
+  if (configPath) {
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    } catch {}
+  }
+  return cfg;
+}
+
+function renderGuestDropPage({ hostName, guestId, expiresAt }) {
+  const esc = (s) =>
+    String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const remainMin = Math.max(1, Math.ceil((expiresAt - Date.now()) / 60000));
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Kairo — Guest Drop</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #F5F5F7; color: #1D1D1F; padding: 24px 16px; }
+  .card { max-width: 440px; margin: 0 auto; background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 10px; padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 19px; font-weight: 600; }
+  p { font-size: 13.5px; color: #6E6E73; }
+  input[type=text], input[type=file] { width: 100%; padding: 10px 12px; border: 1px solid #E5E5EA; border-radius: 8px; font-size: 14px; }
+  button { background: #0A66FF; color: #FFFFFF; border: none; border-radius: 8px; padding: 11px 16px; font-size: 14px; font-weight: 500; cursor: pointer; }
+  button:disabled { opacity: 0.5; }
+  .msg { font-size: 13px; color: #1F9D55; min-height: 18px; }
+  .msg.err { color: #DC2626; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Send files to ${esc(hostName)}</h1>
+    <p>Temporary Guest Drop link (valid ~${remainMin} min). Enter the 4-digit Guest PIN shown on PC.</p>
+    <input type="text" id="gpin" inputmode="numeric" maxlength="4" placeholder="4-digit Guest PIN" />
+    <input type="file" id="gfile" />
+    <button id="gsend">Upload to PC</button>
+    <div class="msg" id="gmsg"></div>
+  </div>
+  <script>
+    const btn = document.getElementById("gsend");
+    const msg = document.getElementById("gmsg");
+    btn.addEventListener("click", async () => {
+      const pin = document.getElementById("gpin").value.trim();
+      const file = document.getElementById("gfile").files[0];
+      if (!pin || !file) { msg.className = "msg err"; msg.textContent = "Enter PIN and select a file."; return; }
+      btn.disabled = true; msg.className = "msg"; msg.textContent = "Uploading...";
+      try {
+        const resp = await fetch("/guest/${esc(guestId)}/upload", {
+          method: "POST",
+          headers: { "x-guest-pin": pin, "x-file-name": encodeURIComponent(file.name) },
+          body: file
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (resp.ok) { msg.className = "msg"; msg.textContent = "Sent " + (j.name || file.name) + "!"; }
+        else { msg.className = "msg err"; msg.textContent = j.error || "Upload failed"; }
+      } catch (e) { msg.className = "msg err"; msg.textContent = "Network error"; }
+      finally { btn.disabled = false; }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+export function createMintuConnectHost(options = {}) {
+  const wsPort = options.wsPort ?? 48101;
+  const httpPort = options.httpPort ?? 48102;
+  const udpPort = options.udpPort ?? 48100;
+  const enableSystemBridge = options.enableSystemBridge ?? true;
+  const enforceLoopbackDashboard = options.enforceLoopbackDashboard ?? true;
+  const trayMode = process.env.MINTU_TRAY_ACTIVE === "1";
+  const defaultConfigDir =
+    process.platform === "win32"
+      ? path.join(process.env.APPDATA || os.homedir(), "Kairo")
+      : path.join(os.homedir(), ".config", "kairo");
+  const configPath =
+    options.configPath === null
+      ? null
+      : (options.configPath ?? path.join(defaultConfigDir, "config.json"));
+
+  const cfg = loadOrCreateConfig(configPath, options.relayUrl ?? process.env.MINTU_RELAY_URL);
+  let currentPin = options.pin ?? generatePin(6);
+  let stopped = false;
+
+  const dropDir = options.dropDir ?? path.join(os.homedir(), "Downloads", "Kairo");
+  const sentDir = path.join(dropDir, ".sent");
+  fs.mkdirSync(dropDir, { recursive: true });
+  fs.mkdirSync(sentDir, { recursive: true });
+
+  const deviceId = options.deviceId ?? cfg.deviceId;
+  const hostName = options.hostName ?? os.hostname();
+
+  const clients = new Set();
+  const authenticatedSockets = new Map(); // peer -> { deviceId, deviceName, token, transport }
+  const activeTokens = new Map(); // token -> { deviceId, peer }
+  const failedPinMap = new Map();
+  const sentFiles = new Map();
+  const sseClients = new Set();
+
+  let activeDeviceId = null;
+  let guestSession = null; // { id, pin, expiresAt, url, qrSvg }
+
+  let relayWs = null;
+  let relayReconnectTimer = null;
+  let relayConnected = false;
+  let relayPeerOnline = false;
+  const cloudPeerId = Symbol("cloud-peer");
+
+  let clipPollTimer = null;
+  let lastPolledWinClip = "";
+  let lowBatteryAlertSent = false;
+
+  const state = {
+    pairedDevices: new Map(), // deviceId -> { device_id, device_name, platform, transport, battery_percent, is_charging, pairedAt }
+    lastClipboard: "",
+    lastClipboardTs: 0,
+    clipboardHistory: [],
+    recentNotifications: [],
+    receivedFiles: [],
+    sentFilesList: [],
+    phonePhotos: [],
+    phonePhotosTotal: 0,
+    phoneFilesDir: "Download",
+    phoneFiles: [],
+    phoneFilesTotal: 0,
+    lastHeartbeat: null,
+    lastMediaAction: null,
+    isRingingPc: false,
+  };
+
+  function saveConfig() {
+    if (!configPath) return;
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    } catch {}
+  }
+
+  function pushClipboardHistory(text, source) {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    state.lastClipboard = clean;
+    state.lastClipboardTs = Date.now();
+    state.clipboardHistory = state.clipboardHistory.filter((x) => x.text !== clean);
+    state.clipboardHistory.unshift({ text: clean, source, ts: state.lastClipboardTs });
+    if (state.clipboardHistory.length > 10) state.clipboardHistory.length = 10;
+  }
+
+  function addActivity(appName, title, body = "", extra = {}) {
+    state.recentNotifications.unshift({
+      id: crypto.randomUUID(),
+      app_name: String(appName || "Kairo"),
+      title: String(title || ""),
+      body: String(body || ""),
+      key: extra.key ? String(extra.key) : "",
+      can_reply: Boolean(extra.can_reply),
+      kind: extra.kind || "event",
+      ts: Date.now(),
+    });
+    if (state.recentNotifications.length > 40) state.recentNotifications.length = 40;
+  }
+
+  function isValidToken(candidate) {
+    if (!candidate || typeof candidate !== "string") return false;
+    for (const token of activeTokens.keys()) {
+      if (timingSafeEqualStr(token, candidate)) return true;
+    }
+    return false;
+  }
+
+  function ensureActiveDeviceId() {
+    if (activeDeviceId && state.pairedDevices.has(activeDeviceId)) return activeDeviceId;
+    const first = state.pairedDevices.keys().next().value || null;
+    activeDeviceId = first;
+    return activeDeviceId;
+  }
+
+  function getActivePeer() {
+    const targetId = ensureActiveDeviceId();
+    if (!targetId) return null;
+    for (const [peer, meta] of authenticatedSockets.entries()) {
+      if (meta.deviceId === targetId) return { peer, meta };
+    }
+    return null;
+  }
+
+  function getPairInfo() {
+    const { lanIp, macAddress } = getLanNetworkInfo();
+    const realWsPort = wsServer.address()?.port ?? wsPort;
+    const realHttpPort = httpServer.address()?.port ?? httpPort;
+    const realUdpPort = udpSocket ? udpSocket.address().port : (udpPort ?? 48100);
+    const pairUri = `kairo://pair?id=${encodeURIComponent(deviceId)}&host=${encodeURIComponent(lanIp)}&port=${realWsPort}&http=${realHttpPort}&pin=${currentPin}`;
+    return {
+      deviceId,
+      hostName,
+      lanIp,
+      macAddress,
+      wsPort: realWsPort,
+      httpPort: realHttpPort,
+      udpPort: realUdpPort,
+      pin: currentPin,
+      pairUri,
+      relayUrl: cfg.relayUrl,
+      roomId: cfg.roomId,
+    };
+  }
+
+  function getActiveGuest() {
+    if (guestSession && Date.now() > guestSession.expiresAt) {
+      guestSession = null;
+    }
+    return guestSession;
+  }
+
+  function getSnapshot() {
+    const activeId = ensureActiveDeviceId();
+    const activeDev = activeId ? state.pairedDevices.get(activeId) : null;
+    const info = getPairInfo();
+    const unreadMessages = state.recentNotifications.filter((n) => n.kind === "notification").length;
+    const devices = Array.from(state.pairedDevices.values()).map((d) => ({
+      device_id: d.device_id,
+      device_name: d.device_name,
+      transport: d.transport || "LAN",
+      battery_percent: d.battery_percent ?? null,
+      is_charging: Boolean(d.is_charging),
+    }));
+    const activeGuest = getActiveGuest();
+    return {
+      hostName,
+      version: PKG_VERSION,
+      trayActive: trayMode,
+      pairedCount: state.pairedDevices.size,
+      activeDeviceId: activeId,
+      devices,
+      connectionMode: activeDev?.transport || null,
+      connectedDeviceName: activeDev?.device_name || null,
+      pin: info.pin,
+      lanIp: info.lanIp,
+      macAddress: info.macAddress,
+      wsPort: info.wsPort,
+      httpPort: info.httpPort,
+      udpPort: info.udpPort,
+      lastClipboard: state.lastClipboard,
+      lastClipboardTs: state.lastClipboardTs,
+      clipboardHistory: state.clipboardHistory,
+      autoClipboard: cfg.autoClipboard,
+      autoOtp: cfg.autoOtp,
+      theme: cfg.theme,
+      lang: cfg.lang,
+      lastHeartbeat: activeDev
+        ? {
+            device_name: activeDev.device_name,
+            battery_percent: activeDev.battery_percent ?? 100,
+            is_charging: Boolean(activeDev.is_charging),
+          }
+        : null,
+      receivedFiles: state.receivedFiles.slice(0, 30),
+      sentFiles: state.sentFilesList.slice(0, 25),
+      phonePhotos: state.phonePhotos.slice(0, 24),
+      phonePhotosTotal: state.phonePhotosTotal,
+      phoneFilesDir: state.phoneFilesDir,
+      phoneFiles: state.phoneFiles.slice(0, 80),
+      phoneFilesTotal: state.phoneFilesTotal,
+      recentNotifications: state.recentNotifications.slice(0, 40),
+      unreadMessages,
+      isRingingPc: state.isRingingPc,
+      guest: activeGuest
+        ? { id: activeGuest.id, pin: activeGuest.pin, url: activeGuest.url, expiresAt: activeGuest.expiresAt }
+        : null,
+      cloud: {
+        enabled: Boolean(cfg.relayUrl),
+        connected: relayConnected,
+        peerOnline: relayPeerOnline,
+        relayUrl: cfg.relayUrl,
+        roomId: cfg.roomId,
+      },
+    };
+  }
+
+  function pushSse() {
+    const line = `data: ${JSON.stringify(getSnapshot())}\n\n`;
+    for (const res of sseClients) {
+      if (!res.writableEnded) res.write(line);
+    }
+  }
+
+  function sendToPeer(peer, type, payload) {
+    const obj = { v: 1, type, id: crypto.randomUUID(), ts: Date.now(), payload };
+    if (peer === cloudPeerId) {
+      if (relayWs && relayWs.readyState === 1 && relayPeerOnline) {
+        try {
+          const env = encryptEnvelope(cfg.roomSecret, cfg.roomId, obj);
+          relayWs.send(JSON.stringify(env));
+        } catch {}
+      }
+      return;
+    }
+    if (!peer || peer.destroyed) return;
+    peer.write(encodeWsTextFrame(JSON.stringify(obj)));
+  }
+
+  function sendToActiveOrAll(type, payload, all = false) {
+    if (!all) {
+      const active = getActivePeer();
+      if (active) {
+        sendToPeer(active.peer, type, payload);
+        return;
+      }
+    }
+    for (const peer of authenticatedSockets.keys()) {
+      sendToPeer(peer, type, payload);
+    }
+  }
+
+  function disconnectDevices(targetDeviceId = null, rotatePin = true) {
+    for (const [peer, meta] of Array.from(authenticatedSockets.entries())) {
+      if (targetDeviceId && meta.deviceId !== targetDeviceId) continue;
+      if (meta.token) activeTokens.delete(meta.token);
+      state.pairedDevices.delete(meta.deviceId);
+      authenticatedSockets.delete(peer);
+      try {
+        sendToPeer(peer, "disconnected", { reason: "Disconnected by PC" });
+        if (peer !== cloudPeerId) peer.end();
+      } catch {}
+    }
+    if (state.pairedDevices.size === 0) {
+      activeDeviceId = null;
+      state.lastHeartbeat = null;
+      state.phonePhotos = [];
+      state.phonePhotosTotal = 0;
+      state.phoneFiles = [];
+      state.phoneFilesTotal = 0;
+      lowBatteryAlertSent = false;
+      if (rotatePin && !options.pin) {
+        currentPin = generatePin(6);
+      }
+    } else {
+      ensureActiveDeviceId();
+    }
+    addActivity("Security", "Device disconnected & session revoked");
+    pushSse();
+  }
+
+  function checkPinRateLimit(ip) {
+    const entry = failedPinMap.get(ip);
+    if (!entry) return { blocked: false };
+    if (entry.lockedUntil && Date.now() < entry.lockedUntil) {
+      const remainSec = Math.ceil((entry.lockedUntil - Date.now()) / 1000);
+      return { blocked: true, remainSec };
+    }
+    if (entry.lockedUntil && Date.now() >= entry.lockedUntil) {
+      failedPinMap.delete(ip);
+    }
+    return { blocked: false };
+  }
+
+  function recordFailedPin(ip) {
+    const entry = failedPinMap.get(ip) || { count: 0, lockedUntil: 0 };
+    entry.count += 1;
+    if (entry.count >= MAX_FAILED_PIN_ATTEMPTS) {
+      entry.lockedUntil = Date.now() + PIN_LOCKOUT_MS;
+      addActivity("Security", `PIN rate limit triggered (${ip})`);
+      pushSse();
+    }
+    failedPinMap.set(ip, entry);
+  }
+
+  function startAutoClipboardWatcher() {
+    if (clipPollTimer) clearInterval(clipPollTimer);
+    if (!enableSystemBridge || !cfg.autoClipboard) return;
+    clipPollTimer = setInterval(async () => {
+      if (stopped || !cfg.autoClipboard || authenticatedSockets.size === 0) return;
+      try {
+        const current = (await readSystemClipboard()).trim();
+        if (current && current !== lastPolledWinClip && current !== state.lastClipboard) {
+          lastPolledWinClip = current;
+          pushClipboardHistory(current, hostName);
+          sendToActiveOrAll("clipboard_sync", { text: current.slice(0, 65536), source_device: hostName }, false);
+          addActivity("Clipboard", "Auto-synced PC clipboard to phone", current.slice(0, 80), { kind: "clipboard" });
+          pushSse();
+        }
+      } catch {}
+    }, 2000);
+  }
+
+  async function handleMessage(peer, msg, transport = "LAN") {
+    const { type, payload = {} } = msg || {};
+    const remoteIp = peer === cloudPeerId ? "cloud-relay" : (peer.remoteAddress || "unknown");
+
+    if (type === "pair_req") {
+      const rl = checkPinRateLimit(remoteIp);
+      if (rl.blocked) {
+        sendToPeer(peer, "pair_ack", {
+          ok: false,
+          error: `Too many failed attempts. Retry in ${rl.remainSec}s`,
+        });
+        return;
+      }
+
+      if (!timingSafeEqualStr(String(payload.pin || ""), currentPin)) {
+        recordFailedPin(remoteIp);
+        sendToPeer(peer, "pair_ack", { ok: false, error: "Invalid PIN" });
+        return;
+      }
+
+      failedPinMap.delete(remoteIp);
+      const token = crypto.randomBytes(32).toString("hex");
+      const devId = String(payload.device_id || crypto.randomUUID()).slice(0, 80);
+      const devName = String(payload.device_name || "Phone").slice(0, 64);
+
+      authenticatedSockets.set(peer, { deviceId: devId, deviceName: devName, token, transport });
+      activeTokens.set(token, { deviceId: devId, peer });
+      state.pairedDevices.set(devId, {
+        device_id: devId,
+        device_name: devName,
+        platform: String(payload.platform || "android").slice(0, 24),
+        transport,
+        battery_percent: 100,
+        is_charging: false,
+        pairedAt: Date.now(),
+      });
+      activeDeviceId = devId;
+
+      const netInfo = getLanNetworkInfo();
+      addActivity("Pairing", `${devName} connected (${transport})`);
+      sendToPeer(peer, "pair_ack", {
+        ok: true,
+        session_token: token,
+        host_name: hostName,
+        mac_address: netInfo.macAddress,
+        pc_stats: getSystemStats(),
+        cloud: {
+          relay_url: cfg.relayUrl,
+          room_id: cfg.roomId,
+          room_secret: cfg.roomSecret,
+        },
+      });
+      sendToPeer(peer, "photos_list_req", { limit: 18 });
+      sendToPeer(peer, "phone_ls_req", { dir: state.phoneFilesDir });
+      pushSse();
+      return;
+    }
+
+    if (peer === cloudPeerId && type === "cloud_hello") {
+      const devId = String(payload.device_id || "cloud-phone").slice(0, 80);
+      const devName = String(payload.device_name || "Phone").slice(0, 64);
+      authenticatedSockets.set(cloudPeerId, {
+        deviceId: devId,
+        deviceName: devName,
+        token: null,
+        transport: "CLOUD",
+      });
+      state.pairedDevices.set(devId, {
+        device_id: devId,
+        device_name: devName,
+        platform: String(payload.platform || "android").slice(0, 24),
+        transport: "CLOUD",
+        battery_percent: 100,
+        is_charging: false,
+        pairedAt: Date.now(),
+      });
+      activeDeviceId = devId;
+      addActivity("Cloud E2E", `${devName} connected remotely`);
+      sendToPeer(cloudPeerId, "cloud_ack", {
+        ok: true,
+        host_name: hostName,
+        pc_stats: getSystemStats(),
+      });
+      sendToPeer(cloudPeerId, "photos_list_req", { limit: 12 });
+      pushSse();
+      return;
+    }
+
+    const auth = authenticatedSockets.get(peer);
+    if (!auth) {
+      sendToPeer(peer, "error", { code: 401, error: "Unauthorized: pairing required" });
+      return;
+    }
+
+    if (type === "heartbeat") {
+      const devName = String(payload.device_name || auth.deviceName || "Phone").slice(0, 64);
+      const pct = Math.max(0, Math.min(100, Number(payload.battery_percent ?? 100)));
+      const charging = Boolean(payload.is_charging);
+      auth.deviceName = devName;
+      const dev = state.pairedDevices.get(auth.deviceId);
+      if (dev) {
+        dev.device_name = devName;
+        dev.battery_percent = pct;
+        dev.is_charging = charging;
+      }
+      state.lastHeartbeat = { battery_percent: pct, is_charging: charging, device_name: devName, ts: Date.now() };
+      if (pct <= 15 && !charging && !lowBatteryAlertSent) {
+        lowBatteryAlertSent = true;
+        addActivity("Battery", `${devName} battery low (${pct}%)`);
+        if (enableSystemBridge) showWindowsToast("Kairo", "Low Phone Battery", `${devName} is at ${pct}%`);
+      } else if (pct > 20 || charging) {
+        lowBatteryAlertSent = false;
+      }
+      pushSse();
+      return;
+    }
+
+    if (type === "clipboard_sync") {
+      const txt = String(payload.text || "").slice(0, 65536);
+      pushClipboardHistory(txt, auth.deviceName);
+      lastPolledWinClip = txt;
+      if (enableSystemBridge && txt) await writeSystemClipboard(txt);
+      sendToPeer(peer, "clipboard_ack", { length: txt.length });
+      addActivity("Clipboard", "Copied item from phone", txt.slice(0, 90), { kind: "clipboard" });
+      pushSse();
+      return;
+    }
+
+    if (type === "ocr_text") {
+      const txt = String(payload.text || "").trim().slice(0, 65536);
+      if (txt) {
+        pushClipboardHistory(txt, `${auth.deviceName} OCR`);
+        lastPolledWinClip = txt;
+        if (enableSystemBridge) {
+          await writeSystemClipboard(txt);
+          showWindowsToast("Camera OCR", "Text copied to PC clipboard", txt.slice(0, 120));
+        }
+        sendToPeer(peer, "ocr_ack", { length: txt.length, ok: true });
+        addActivity("Camera OCR", "Scanned text copied to PC", txt.slice(0, 90), { kind: "clipboard" });
+        pushSse();
+      }
+      return;
+    }
+
+    if (type === "audio_sessions_req") {
+      const sessions = enableSystemBridge ? await listAudioSessions() : [];
+      sendToPeer(peer, "audio_sessions", { sessions });
+      return;
+    }
+
+    if (type === "set_app_volume") {
+      const pid = Number(payload.pid || 0);
+      const vol = payload.volume;
+      const muted = payload.muted;
+      const ok = enableSystemBridge ? await setAppAudioVolume(pid, vol, muted) : true;
+      sendToPeer(peer, "audio_sessions_ack", { pid, ok });
+      return;
+    }
+
+    if (type === "open_url") {
+      const rawUrl = String(payload.url || "").trim();
+      if (!isValidHttpUrl(rawUrl)) {
+        sendToPeer(peer, "error", { code: 400, error: "Only http:// and https:// URLs are allowed" });
+        return;
+      }
+      const ok = enableSystemBridge ? await openSafeUrlOnPc(rawUrl) : true;
+      sendToPeer(peer, "url_ack", { ok, url: rawUrl });
+      addActivity("Open URL", "Opened link on PC", rawUrl.slice(0, 90));
+      pushSse();
+      return;
+    }
+
+    if (type === "mouse_move") {
+      if (enableSystemBridge) sendMouseMove(payload.dx, payload.dy);
+      return;
+    }
+    if (type === "mouse_click") {
+      if (enableSystemBridge) sendMouseClick(String(payload.button || "left"));
+      return;
+    }
+    if (type === "mouse_scroll") {
+      if (enableSystemBridge) sendMouseScroll(payload.dy);
+      return;
+    }
+    if (type === "key_type") {
+      if (enableSystemBridge) sendKeyboardText(payload.text);
+      return;
+    }
+    if (type === "key_special") {
+      if (enableSystemBridge) sendSpecialKey(payload.key);
+      return;
+    }
+
+    if (type === "presenter") {
+      const act = String(payload.action || "");
+      const map = { next: "presenter_next", prev: "presenter_prev", start: "presenter_start", exit: "presenter_exit" };
+      const mapped = map[act];
+      if (mapped) {
+        const ok = enableSystemBridge ? await triggerMediaAction(mapped) : true;
+        sendToPeer(peer, "presenter_ack", { action: act, ok });
+        addActivity("Remote Input", `Presenter: ${act}`, "", { kind: "remote" });
+        pushSse();
+      }
+      return;
+    }
+
+    if (type === "peek_screen_req") {
+      const jpgB64 = enableSystemBridge ? await capturePcScreenJpeg(1080, 60) : null;
+      sendToPeer(peer, "pc_screen_frame", {
+        ok: Boolean(jpgB64 || !enableSystemBridge),
+        jpg_b64: jpgB64 || "",
+        ts: Date.now(),
+      });
+      addActivity("Remote Screen", "PC screen snapshot sent to phone", "", { kind: "remote" });
+      pushSse();
+      return;
+    }
+
+    if (type === "quick_action") {
+      const act = String(payload.action || "");
+      let ok = false;
+      if (act === "screen_off") {
+        ok = enableSystemBridge ? await turnOffMonitor() : true;
+        addActivity("Quick Action", "Monitor turned off remotely");
+      } else if (act === "shutdown_60") {
+        ok = enableSystemBridge ? await scheduleShutdownPc(60) : true;
+        addActivity("Power", "Shutdown scheduled in 60s");
+      } else if (act === "cancel_shutdown") {
+        ok = enableSystemBridge ? await cancelShutdownPc() : true;
+        addActivity("Power", "Scheduled shutdown canceled");
+      }
+      sendToPeer(peer, "security_ack", { action: act, ok });
+      pushSse();
+      return;
+    }
+
+    if (type === "call_state") {
+      const st = String(payload.state || "");
+      const caller = String(payload.caller || "Incoming call").slice(0, 80);
+      if (st === "ringing") {
+        if (enableSystemBridge) {
+          await triggerMediaAction("play_pause");
+          showWindowsToast("Call Sync", caller, "Auto-paused PC media on incoming call");
+        }
+        addActivity("Call Sync", "Auto-paused media on incoming call", caller, { kind: "call" });
+        pushSse();
+      }
+      return;
+    }
+
+    if (type === "photos_list") {
+      const items = Array.isArray(payload.items) ? payload.items.slice(0, 24) : [];
+      state.phonePhotos = items.map((p) => ({
+        id: String(p.id || ""),
+        name: sanitizeFilename(p.name || "photo.jpg"),
+        size: Number(p.size || 0),
+        date_ts: Number(p.date_ts || 0),
+        thumb_b64: typeof p.thumb_b64 === "string" && p.thumb_b64.length < 180000 ? p.thumb_b64 : "",
+      }));
+      state.phonePhotosTotal = Number(payload.total ?? state.phonePhotos.length);
+      pushSse();
+      return;
+    }
+
+    if (type === "phone_files_list") {
+      const items = Array.isArray(payload.items) ? payload.items.slice(0, 80) : [];
+      state.phoneFilesDir = String(payload.dir || "Download").slice(0, 120);
+      state.phoneFiles = items.map((f) => ({
+        name: String(f.name || "").slice(0, 140),
+        path: String(f.path || "").slice(0, 260),
+        is_dir: Boolean(f.is_dir),
+        size: Number(f.size || 0),
+        date_ts: Number(f.date_ts || 0),
+      }));
+      state.phoneFilesTotal = Number(payload.total ?? state.phoneFiles.length);
+      pushSse();
+      return;
+    }
+
+    if (type === "cloud_file_drop") {
+      const rawName = String(payload.name || `cloud-drop-${Date.now()}.bin`);
+      const dataB64 = String(payload.data_b64 || "");
+      const buf = Buffer.from(dataB64, "base64");
+      if (buf.length > MAX_CLOUD_FILE_BYTES) {
+        sendToPeer(peer, "error", { code: 413, error: "Cloud file exceeds 1.4 MB limit" });
+        return;
+      }
+      const { safeName, fullPath } = resolveSafeChild(dropDir, rawName);
+      fs.writeFileSync(fullPath, buf);
+      const rec = { name: safeName, size: buf.length, saved_path: fullPath, ts: Date.now() };
+      state.receivedFiles.unshift(rec);
+      addActivity("Received (Cloud)", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
+      sendToPeer(peer, "file_received", { name: safeName, size: buf.length, ts: rec.ts });
+      pushSse();
+      return;
+    }
+
+    if (type === "media_control") {
+      const action = String(payload.action || "");
+      state.lastMediaAction = { action, ts: Date.now() };
+      const executed = enableSystemBridge && action ? await triggerMediaAction(action) : true;
+      sendToPeer(peer, "media_ack", { action, ok: executed });
+      addActivity("Remote Input", `Media: ${action}`, "", { kind: "remote" });
+      pushSse();
+      return;
+    }
+
+    if (type === "ring_pc") {
+      state.isRingingPc = true;
+      const ok = enableSystemBridge ? ringPc(15) : true;
+      if (enableSystemBridge) showWindowsToast("Kairo", "Find My PC Alarm", "Triggered from your phone");
+      sendToPeer(peer, "find_ack", { action: "ring_pc", ok });
+      addActivity("Find PC", "Alarm triggered from phone");
+      pushSse();
+      return;
+    }
+
+    if (type === "stop_ring_pc") {
+      state.isRingingPc = false;
+      const ok = enableSystemBridge ? stopRingPc() : true;
+      sendToPeer(peer, "find_ack", { action: "stop_ring_pc", ok });
+      addActivity("Find PC", "Alarm stopped");
+      pushSse();
+      return;
+    }
+
+    if (type === "lock_pc") {
+      const ok = enableSystemBridge ? await lockPc() : true;
+      sendToPeer(peer, "security_ack", { action: "lock_pc", ok });
+      addActivity("Security", "PC locked remotely");
+      pushSse();
+      return;
+    }
+
+    if (type === "sleep_pc") {
+      sendToPeer(peer, "security_ack", { action: "sleep_pc", ok: true });
+      addActivity("Power", "PC sleep triggered remotely");
+      pushSse();
+      if (enableSystemBridge) setTimeout(() => sleepPc(), 400);
+      return;
+    }
+
+    if (type === "pc_stats_req") {
+      sendToPeer(peer, "pc_stats", getSystemStats());
+      return;
+    }
+
+    if (type === "notification") {
+      const appName = String(payload.app_name || "Phone").slice(0, 48);
+      const title = String(payload.title || "").slice(0, 120);
+      const body = String(payload.body || "").slice(0, 240);
+      const key = String(payload.key || "").slice(0, 160);
+      const canReply = Boolean(payload.can_reply);
+      addActivity(appName, title, body, { key, can_reply: canReply, kind: "notification" });
+
+      // Auto-OTP / 2FA code capture
+      const otp = cfg.autoOtp ? extractOtpCode(title, body) : null;
+      if (otp) {
+        pushClipboardHistory(otp, `${appName} OTP`);
+        lastPolledWinClip = otp;
+        if (enableSystemBridge) {
+          await writeSystemClipboard(otp);
+          showWindowsToast("OTP Copied", `Code ${otp} copied`, "Press Ctrl+V to paste");
+        }
+        addActivity("OTP Auto-Copy", `Code ${otp} copied to PC clipboard`, appName, { kind: "clipboard" });
+      } else if (enableSystemBridge && (title || body)) {
+        showWindowsToast(appName, title, body);
+      }
+      pushSse();
+      return;
+    }
+
+    if (type === "ping_device") {
+      sendToPeer(peer, "pong_device", { host_name: hostName, pc_stats: getSystemStats() });
+      addActivity("Kairo", "Ping received from phone", String(payload.message || "").slice(0, 80));
+      pushSse();
+    }
+  }
+
+  // 0. Zero-Knowledge Cloud Relay Client
+  function stopCloudRelay() {
+    if (relayReconnectTimer) {
+      clearTimeout(relayReconnectTimer);
+      relayReconnectTimer = null;
+    }
+    relayConnected = false;
+    relayPeerOnline = false;
+    const oldCloudAuth = authenticatedSockets.get(cloudPeerId);
+    if (oldCloudAuth) {
+      authenticatedSockets.delete(cloudPeerId);
+      state.pairedDevices.delete(oldCloudAuth.deviceId);
+      ensureActiveDeviceId();
+    }
+    if (relayWs) {
+      try {
+        relayWs.close();
+      } catch {}
+      relayWs = null;
+    }
+  }
+
+  function startCloudRelay() {
+    stopCloudRelay();
+    if (stopped || !cfg.relayUrl) {
+      pushSse();
+      return;
+    }
+    if (typeof globalThis.WebSocket !== "function") return;
+
+    let connectUrl = cfg.relayUrl.trim();
+    try {
+      const u = new URL(connectUrl);
+      u.searchParams.set("room", cfg.roomId);
+      connectUrl = u.toString();
+    } catch {
+      return;
+    }
+
+    try {
+      const ws = new globalThis.WebSocket(connectUrl);
+      relayWs = ws;
+
+      ws.addEventListener("open", () => {
+        if (relayWs !== ws) return;
+        ws.send(
+          JSON.stringify({
+            type: "join_room",
+            room_id: cfg.roomId,
+            role: "pc",
+            auth_tag: computeRoomAuthTag(cfg.roomSecret, cfg.roomId),
+          })
+        );
+      });
+
+      ws.addEventListener("message", (ev) => {
+        if (relayWs !== ws) return;
+        let msg;
+        try {
+          msg = JSON.parse(String(ev.data || ""));
+        } catch {
+          return;
+        }
+        if (msg.type === "joined") {
+          relayConnected = true;
+          relayPeerOnline = Boolean(msg.peer_online);
+          pushSse();
+          return;
+        }
+        if (msg.type === "peer_status") {
+          relayPeerOnline = Boolean(msg.peer_online);
+          if (!relayPeerOnline) {
+            const auth = authenticatedSockets.get(cloudPeerId);
+            if (auth) {
+              authenticatedSockets.delete(cloudPeerId);
+              state.pairedDevices.delete(auth.deviceId);
+              ensureActiveDeviceId();
+              addActivity("Cloud E2E", `${auth.deviceName} disconnected`);
+            }
+          }
+          pushSse();
+          return;
+        }
+        if (msg.type === "relay_enc") {
+          try {
+            const inner = decryptEnvelope(cfg.roomSecret, cfg.roomId, msg);
+            relayPeerOnline = true;
+            if (!authenticatedSockets.has(cloudPeerId) && inner?.type !== "cloud_hello") {
+              authenticatedSockets.set(cloudPeerId, {
+                deviceId: "cloud-phone",
+                deviceName: "Phone (Cloud)",
+                token: null,
+                transport: "CLOUD",
+              });
+              state.pairedDevices.set("cloud-phone", {
+                device_id: "cloud-phone",
+                device_name: "Phone (Cloud)",
+                platform: "android",
+                transport: "CLOUD",
+                battery_percent: 100,
+                is_charging: false,
+                pairedAt: Date.now(),
+              });
+              activeDeviceId = "cloud-phone";
+            }
+            handleMessage(cloudPeerId, inner, "CLOUD");
+          } catch {
+            addActivity("Security", "Blocked invalid or tampered Cloud E2E payload");
+            pushSse();
+          }
+        }
+      });
+
+      const scheduleReconnect = () => {
+        if (relayWs !== ws) return;
+        relayWs = null;
+        relayConnected = false;
+        relayPeerOnline = false;
+        const auth = authenticatedSockets.get(cloudPeerId);
+        if (auth) {
+          authenticatedSockets.delete(cloudPeerId);
+          state.pairedDevices.delete(auth.deviceId);
+          ensureActiveDeviceId();
+        }
+        pushSse();
+        if (!stopped && cfg.relayUrl) relayReconnectTimer = setTimeout(startCloudRelay, 4000);
+      };
+
+      ws.addEventListener("close", scheduleReconnect);
+      ws.addEventListener("error", scheduleReconnect);
+    } catch {
+      if (!stopped && cfg.relayUrl) relayReconnectTimer = setTimeout(startCloudRelay, 5000);
+    }
+  }
+
+  // 1. Local LAN WebSocket Control Server
+  const wsServer = http.createServer((_req, res) => {
+    res.writeHead(426, { ...SECURITY_HEADERS, "Content-Type": "text/plain" });
+    res.end("WebSocket Upgrade Required");
+  });
+
+  wsServer.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (!key) {
+      socket.destroy();
+      return;
+    }
+    const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "\r\n",
+      ].join("\r\n")
+    );
+    clients.add(socket);
+
+    let pendingBuf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      pendingBuf = Buffer.concat([pendingBuf, chunk]);
+      const { messages, remaining } = decodeWsFrames(pendingBuf);
+      pendingBuf = remaining;
+      for (const m of messages) {
+        if (m.opcode === 0x08) {
+          socket.end();
+          return;
+        }
+        if (m.opcode === 0x09) {
+          socket.write(Buffer.from([0x8a, 0x00]));
+          continue;
+        }
+        if (m.opcode === 0x01) {
+          try {
+            handleMessage(socket, JSON.parse(m.data), "LAN");
+          } catch {}
+        }
+      }
+    });
+
+    const cleanupSocket = () => {
+      clients.delete(socket);
+      const auth = authenticatedSockets.get(socket);
+      if (auth) {
+        authenticatedSockets.delete(socket);
+        if (auth.token) activeTokens.delete(auth.token);
+        state.pairedDevices.delete(auth.deviceId);
+        ensureActiveDeviceId();
+        if (state.pairedDevices.size === 0) state.lastHeartbeat = null;
+        addActivity("Pairing", `${auth.deviceName} disconnected`);
+        pushSse();
+      }
+    };
+    socket.on("close", cleanupSocket);
+    socket.on("error", cleanupSocket);
+  });
+
+  function readBodyWithLimit(req, maxBytes) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let aborted = false;
+      req.on("data", (c) => {
+        if (aborted) return;
+        total += c.length;
+        if (total > maxBytes) {
+          aborted = true;
+          reject(Object.assign(new Error("Payload Too Large"), { statusCode: 413 }));
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on("end", () => {
+        if (!aborted) resolve(Buffer.concat(chunks));
+      });
+      req.on("error", (err) => {
+        if (!aborted) reject(err);
+      });
+    });
+  }
+
+  function requireLoopback(req, res) {
+    if (!enforceLoopbackDashboard) return true;
+    const remote = req.socket?.remoteAddress || "";
+    if (!isLoopbackAddress(remote)) {
+      res.writeHead(403, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Forbidden: localhost only" }));
+      return false;
+    }
+    return true;
+  }
+
+  function requireRemoteToken(req, res) {
+    const token = String(req.headers["x-mintu-token"] || "");
+    if (!isValidToken(token)) {
+      res.writeHead(401, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Unauthorized: valid session token required" }));
+      return false;
+    }
+    return true;
+  }
+
+  // 2. HTTP Server
+  const httpServer = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+
+    if (req.method === "GET" && urlPath === "/health") {
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          protocol_rev: PROTOCOL_REV,
+          version: PKG_VERSION,
+          host_name: hostName,
+          paired: state.pairedDevices.size,
+          cloud_connected: relayConnected,
+        })
+      );
+      return;
+    }
+
+    // Sandboxed Temporary Guest Web Drop (accessible over LAN ONLY with secret 128-bit ID + 4-digit PIN)
+    if (urlPath.startsWith("/guest/")) {
+      const activeGuest = getActiveGuest();
+      const parts = urlPath.slice("/guest/".length).split("/");
+      const reqGuestId = parts[0] || "";
+      if (!activeGuest || !timingSafeEqualStr(reqGuestId, activeGuest.id)) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("Guest session expired or not found");
+        return;
+      }
+      if (req.method === "GET" && parts.length === 1) {
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8" });
+        res.end(renderGuestDropPage({ hostName, guestId: activeGuest.id, expiresAt: activeGuest.expiresAt }));
+        return;
+      }
+      if (req.method === "POST" && parts[1] === "upload") {
+        const pinHdr = String(req.headers["x-guest-pin"] || "");
+        if (!timingSafeEqualStr(pinHdr, activeGuest.pin)) {
+          res.writeHead(401, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Invalid Guest PIN" }));
+          return;
+        }
+        try {
+          const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `guest-${Date.now()}.bin`));
+          const { safeName, fullPath } = resolveSafeChild(dropDir, rawName);
+          const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
+          fs.writeFileSync(fullPath, buf);
+          const rec = { name: safeName, size: buf.length, saved_path: fullPath, ts: Date.now() };
+          state.receivedFiles.unshift(rec);
+          addActivity("Guest Drop", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
+          pushSse();
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, name: safeName, size: buf.length }));
+        } catch (err) {
+          res.writeHead(err?.statusCode || 400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: err?.message || "Upload failed" }));
+        }
+        return;
+      }
+    }
+
+    if (req.method === "POST" && urlPath === "/upload") {
+      if (!requireRemoteToken(req, res)) return;
+      try {
+        const rawName = String(req.headers["x-file-name"] || `drop-${Date.now()}.bin`);
+        const { safeName, fullPath } = resolveSafeChild(dropDir, rawName);
+        const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
+        fs.writeFileSync(fullPath, buf);
+        const rec = { name: safeName, size: buf.length, saved_path: fullPath, ts: Date.now() };
+        state.receivedFiles.unshift(rec);
+        addActivity("Received", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
+        sendToActiveOrAll("file_received", { name: safeName, size: buf.length, ts: rec.ts }, true);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, name: safeName, size: buf.length }));
+      } catch (err) {
+        const code = err?.statusCode || 400;
+        res.writeHead(code, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err?.message || "Upload failed" }));
+      }
+      return;
+    }
+
+    if (req.method === "GET" && urlPath.startsWith("/pc-drop/")) {
+      if (!requireRemoteToken(req, res)) return;
+      const id = path.basename(urlPath.slice("/pc-drop/".length));
+      const item = sentFiles.get(id);
+      if (item && fs.existsSync(item.fullPath)) {
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${item.name}"`,
+          "Content-Length": String(item.size),
+        });
+        fs.createReadStream(item.fullPath).pipe(res);
+        return;
+      }
+      res.writeHead(404, SECURITY_HEADERS);
+      res.end("Not Found");
+      return;
+    }
+
+    if (!requireLoopback(req, res)) return;
+
+    if (req.method === "GET" && urlPath === "/") {
+      const info = getPairInfo();
+      const qrSvg = generateQrSvg(info.pairUri);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        renderDashboardHtml({
+          ...info,
+          version: PKG_VERSION,
+          trayActive: trayMode,
+          theme: cfg.theme,
+          lang: cfg.lang,
+          qrSvg,
+        })
+      );
+      return;
+    }
+
+    if (req.method === "GET" && urlPath.startsWith("/fonts/")) {
+      const key = path.basename(urlPath);
+      const fontPath = FONT_FILES[key];
+      if (fontPath && fs.existsSync(fontPath)) {
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "font/woff2",
+          "Cache-Control": "public, max-age=31536000, immutable",
+        });
+        fs.createReadStream(fontPath).pipe(res);
+        return;
+      }
+    }
+
+    if (req.method === "GET" && urlPath === "/logo.png") {
+      const logoPath = path.resolve(__dirname, "..", "assets", "kairo-logo.png");
+      if (fs.existsSync(logoPath)) {
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=86400",
+        });
+        fs.createReadStream(logoPath).pipe(res);
+        return;
+      }
+    }
+
+    if (req.method === "GET" && urlPath === "/qr.svg") {
+      const info = getPairInfo();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "image/svg+xml", "Cache-Control": "no-store" });
+      res.end(generateQrSvg(info.pairUri));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/guest-qr.svg") {
+      const g = getActiveGuest();
+      if (!g) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("No guest session");
+        return;
+      }
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "image/svg+xml", "Cache-Control": "no-store" });
+      res.end(g.qrSvg);
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/events") {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(`data: ${JSON.stringify(getSnapshot())}\n\n`);
+      sseClients.add(res);
+      req.on("close", () => sseClients.delete(res));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/pair-info") {
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(getPairInfo()));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath.startsWith("/files/")) {
+      try {
+        const rawReq = decodeURIComponent(urlPath.slice("/files/".length));
+        if (rawReq.includes("..") || rawReq.includes("/") || rawReq.includes("\\")) {
+          res.writeHead(400, SECURITY_HEADERS);
+          res.end("Invalid filename");
+          return;
+        }
+        const { safeName, fullPath } = resolveSafeChild(dropDir, rawReq);
+        if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": `attachment; filename="${safeName}"`,
+          });
+          fs.createReadStream(fullPath).pipe(res);
+          return;
+        }
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Invalid filename");
+        return;
+      }
+    }
+
+    const readJson = async () => JSON.parse((await readBodyWithLimit(req, MAX_JSON_BYTES)).toString("utf8"));
+
+    if (req.method === "POST" && urlPath === "/api/prefs") {
+      try {
+        const body = await readJson();
+        if (body.theme === "light" || body.theme === "dark") cfg.theme = body.theme;
+        if (body.lang && isSupportedLanguage(body.lang)) cfg.lang = String(body.lang).toLowerCase();
+        if (typeof body.autoOtp === "boolean") cfg.autoOtp = body.autoOtp;
+        saveConfig();
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, theme: cfg.theme, lang: cfg.lang, autoOtp: cfg.autoOtp }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/select-device") {
+      try {
+        const body = await readJson();
+        const id = String(body.deviceId || "");
+        if (state.pairedDevices.has(id)) {
+          activeDeviceId = id;
+          sendToActiveOrAll("photos_list_req", { limit: 18 }, false);
+          sendToActiveOrAll("phone_ls_req", { dir: state.phoneFilesDir }, false);
+          pushSse();
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, activeDeviceId }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/guest-session") {
+      const info = getPairInfo();
+      const id = crypto.randomBytes(16).toString("hex");
+      const pin = generatePin(4);
+      const url = `http://${info.lanIp}:${info.httpPort}/guest/${id}`;
+      guestSession = {
+        id,
+        pin,
+        url,
+        expiresAt: Date.now() + GUEST_TTL_MS,
+        qrSvg: generateQrSvg(url),
+      };
+      addActivity("Guest Drop", "Temporary 5-min guest link created", `PIN ${pin}`);
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, id, pin, url, expiresAt: guestSession.expiresAt }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/guest-close") {
+      guestSession = null;
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/send-clipboard") {
+      try {
+        const body = await readJson();
+        const text = String(body.text || "").trim().slice(0, 65536);
+        if (text) {
+          pushClipboardHistory(text, hostName);
+          sendToActiveOrAll("clipboard_sync", { text, source_device: hostName }, false);
+          addActivity("Clipboard", "Copied 1 item to phone clipboard", text.slice(0, 80), { kind: "clipboard" });
+          pushSse();
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/copy-local") {
+      try {
+        const body = await readJson();
+        const text = String(body.text || "").slice(0, 65536);
+        if (text && enableSystemBridge) await writeSystemClipboard(text);
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/auto-clipboard") {
+      try {
+        const body = await readJson();
+        cfg.autoClipboard = Boolean(body.enabled);
+        saveConfig();
+        startAutoClipboardWatcher();
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, enabled: cfg.autoClipboard }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/open-url") {
+      try {
+        const body = await readJson();
+        const url = String(body.url || "").trim();
+        if (!isValidHttpUrl(url)) {
+          res.writeHead(400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Only http:// and https:// URLs allowed" }));
+          return;
+        }
+        sendToActiveOrAll("open_url", { url }, false);
+        addActivity("Open URL", "Sent link to open on phone", url.slice(0, 90));
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/take-photo") {
+      sendToActiveOrAll("take_photo_req", { source: hostName }, false);
+      addActivity("Continuity Camera", "Requested photo capture from phone");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/notif-reply") {
+      try {
+        const body = await readJson();
+        const key = String(body.key || "").trim();
+        const text = String(body.text || "").trim().slice(0, 2000);
+        if (key && text) {
+          sendToActiveOrAll("notif_reply", { key, text }, false);
+          addActivity("Quick Reply", "Sent reply to phone", text.slice(0, 80));
+          pushSse();
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/notif-dismiss") {
+      try {
+        const body = await readJson();
+        const key = String(body.key || "").trim();
+        if (key) {
+          sendToActiveOrAll("notif_dismiss", { key }, false);
+          state.recentNotifications = state.recentNotifications.filter((n) => n.key !== key);
+          pushSse();
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/request-photos") {
+      sendToActiveOrAll("photos_list_req", { limit: 24 }, false);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/fetch-photo") {
+      try {
+        const body = await readJson();
+        sendToActiveOrAll(
+          "photo_fetch_req",
+          { id: String(body.id || ""), name: sanitizeFilename(body.name || "photo.jpg") },
+          false
+        );
+        addActivity("Photos", "Downloading full photo from phone", String(body.name || ""));
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/browse-phone") {
+      try {
+        const body = await readJson();
+        sendToActiveOrAll("phone_ls_req", { dir: String(body.dir || "Download").slice(0, 120) }, false);
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/pull-phone-file") {
+      try {
+        const body = await readJson();
+        sendToActiveOrAll(
+          "phone_pull_req",
+          { path: String(body.path || "").slice(0, 260), name: sanitizeFilename(body.name || "file.bin") },
+          false
+        );
+        addActivity("Phone Files", "Pulling file from phone", String(body.name || ""));
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/push-file") {
+      try {
+        const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `pc-file-${Date.now()}.bin`));
+        const id = crypto.randomUUID();
+        const { safeName } = resolveSafeChild(sentDir, rawName);
+        const { fullPath } = resolveSafeChild(sentDir, `${id}-${safeName}`);
+        const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
+        fs.writeFileSync(fullPath, buf);
+        const item = { id, name: safeName, size: buf.length, fullPath, ts: Date.now() };
+        sentFiles.set(id, item);
+        state.sentFilesList.unshift({ id, name: safeName, size: buf.length, ts: item.ts });
+        if (state.sentFilesList.length > 25) state.sentFilesList.length = 25;
+
+        const target = getActivePeer();
+        if (target) {
+          if (target.meta.transport === "CLOUD") {
+            if (buf.length <= MAX_CLOUD_FILE_BYTES) {
+              sendToPeer(target.peer, "cloud_file_drop", {
+                name: safeName,
+                size: buf.length,
+                data_b64: buf.toString("base64"),
+              });
+            }
+          } else {
+            sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, ts: item.ts });
+          }
+        }
+        addActivity("Sent File", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, id, name: safeName, size: buf.length }));
+      } catch (err) {
+        const code = err?.statusCode || 400;
+        res.writeHead(code, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err?.message || "Push failed" }));
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/cloud-config") {
+      try {
+        const body = await readJson();
+        const nextUrl = String(body.relayUrl || "").trim();
+        if (!isValidRelayUrl(nextUrl)) {
+          res.writeHead(400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Relay URL must start with wss:// or ws://" }));
+          return;
+        }
+        cfg.relayUrl = nextUrl;
+        saveConfig();
+        startCloudRelay();
+        sendToActiveOrAll(
+          "cloud_config_sync",
+          { relay_url: cfg.relayUrl, room_id: cfg.roomId, room_secret: cfg.roomSecret },
+          true
+        );
+        addActivity("Cloud E2E", nextUrl ? "Relay configured" : "Cloud Relay disabled");
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, relayUrl: cfg.relayUrl, roomId: cfg.roomId }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/cloud-rotate") {
+      const fresh = generateRoomCredentials();
+      cfg.roomId = fresh.roomId;
+      cfg.roomSecret = fresh.roomSecret;
+      saveConfig();
+      disconnectDevices(null, true);
+      startCloudRelay();
+      addActivity("Security", "Cloud E2E key rotated (old devices revoked)");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, roomId: cfg.roomId }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/disconnect") {
+      let targetId = null;
+      try {
+        const buf = await readBodyWithLimit(req, MAX_JSON_BYTES);
+        if (buf.length > 0) targetId = JSON.parse(buf.toString("utf8")).deviceId || null;
+      } catch {}
+      disconnectDevices(targetId, true);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pin: currentPin }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/ring-phone") {
+      sendToActiveOrAll("ring_phone", { duration_sec: 15, message: `Ring from ${hostName}` }, false);
+      addActivity("Find Phone", "Alarm sent to phone");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/stop-ring-phone") {
+      sendToActiveOrAll("stop_ring_phone", {}, false);
+      addActivity("Find Phone", "Alarm stop requested");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/lock-phone") {
+      sendToActiveOrAll("lock_phone", { source: hostName }, false);
+      addActivity("Security", "Lock screen sent to phone");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/stop-ring-pc") {
+      state.isRingingPc = false;
+      if (enableSystemBridge) stopRingPc();
+      addActivity("Find PC", "Alarm stopped from PC");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/open-drops") {
+      if (enableSystemBridge) openDropFolder(dropDir);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, dropDir }));
+      return;
+    }
+
+    res.writeHead(404, SECURITY_HEADERS);
+    res.end("Not Found");
+  });
+
+  // 3. UDP LAN Auto-Discovery Responder (:48100)
+  let udpSocket = null;
+
+  return {
+    get pin() {
+      return currentPin;
+    },
+    get roomId() {
+      return cfg.roomId;
+    },
+    get roomSecret() {
+      return cfg.roomSecret;
+    },
+    state,
+    start: () =>
+      new Promise((resolve) => {
+        wsServer.listen(wsPort, "0.0.0.0", () => {
+          httpServer.listen(httpPort, "0.0.0.0", () => {
+            const finish = (boundUdpPort) => {
+              if (cfg.relayUrl) startCloudRelay();
+              startAutoClipboardWatcher();
+              const info = getPairInfo();
+              resolve({ ...info, udpPort: boundUdpPort });
+            };
+            if (udpPort === null) {
+              finish(0);
+              return;
+            }
+            udpSocket = dgram.createSocket({ type: "udp4", reuseAddr: true });
+            udpSocket.on("message", (buf, rinfo) => {
+              const text = buf.toString("utf8").trim();
+              if (text === "KAIRO_DISCOVER" || text === "MINTU_CONNECT_DISCOVER") {
+                const info = getPairInfo();
+                const reply = Buffer.from(
+                  JSON.stringify({
+                    type: "mintu_connect_announce",
+                    device_id: info.deviceId,
+                    host_name: info.hostName,
+                    lan_ip: info.lanIp,
+                    ws_port: info.wsPort,
+                    http_port: info.httpPort,
+                  })
+                );
+                udpSocket.send(reply, rinfo.port, rinfo.address);
+              }
+            });
+            udpSocket.on("error", () => {});
+            udpSocket.bind(udpPort, "0.0.0.0", () => {
+              try {
+                udpSocket.setBroadcast(true);
+              } catch {}
+              finish(udpSocket.address().port);
+            });
+          });
+        });
+      }),
+    stop: () =>
+      new Promise((resolve) => {
+        stopped = true;
+        if (clipPollTimer) clearInterval(clipPollTimer);
+        stopCloudRelay();
+        stopRingPc();
+        stopInputHelper();
+        for (const s of clients) s.destroy();
+        for (const r of sseClients) r.end();
+        const closeHttp = () =>
+          wsServer.close(() => {
+            httpServer.closeAllConnections?.();
+            httpServer.close(resolve);
+          });
+        if (udpSocket) {
+          try {
+            udpSocket.close(closeHttp);
+          } catch {
+            closeHttp();
+          }
+        } else {
+          closeHttp();
+        }
+      }),
+  };
+}
+
+export { createMintuConnectHost as createKairoHost };
+
+if (process.argv[1] && import.meta.url === `file:///${process.argv[1].replace(/\\/g, "/")}`) {
+  const host = createMintuConnectHost();
+  host.start().then((info) => {
+    console.log("Kairo PC Host v1.1 (rev 4) is running!");
+    console.log(`  Dashboard + QR: http://127.0.0.1:${info.httpPort}/`);
+    console.log(`  LAN Address:    ${info.lanIp} (WS: ${info.wsPort}, Drop: ${info.httpPort}, UDP: ${info.udpPort})`);
+    if (info.macAddress) console.log(`  MAC (WoL):      ${info.macAddress}`);
+    console.log(`  Pairing PIN:    ${info.pin}`);
+    if (info.relayUrl) console.log(`  Cloud Relay:    ${info.relayUrl} (E2E AES-256-GCM)`);
+  });
+}

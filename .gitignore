@@ -1,0 +1,38 @@
+# Secrets, Keystores & Local Runtime Config
+.mintu-config.json
+kairo-config.json
+key.properties
+*.jks
+*.keystore
+*.log
+
+# Node
+node_modules/
+pc-host/node_modules/
+cloud-relay/node_modules/
+cloud-relay/cf-worker/.wrangler/
+
+# Rust / Desktop & Release Binaries
+desktop/target/
+release/
+*.WebView2/
+
+# Flutter / Android / iOS Generated Local Paths
+mobile/.dart_tool/
+mobile/.idea/
+mobile/.flutter-plugins-dependencies
+mobile/build/
+mobile/android/.gradle/
+mobile/android/local.properties
+mobile/android/key.properties
+mobile/android/app/debug/
+mobile/android/app/profile/
+mobile/android/app/release/
+mobile/ios/Flutter/Generated.xcconfig
+mobile/ios/Flutter/flutter_export_environment.sh
+mobile/ios/Flutter/ephemeral/
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+preview_*.png

@@ -1,0 +1,38 @@
+name: Kairo CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  pc-host-and-cloud-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install PC Host dependencies
+        working-directory: pc-host
+        run: npm ci
+      - name: Run PC Host security & protocol tests
+        working-directory: pc-host
+        run: npm test
+      - name: Run Cloud Relay E2E AES-256-GCM tests
+        working-directory: cloud-relay
+        run: npm test
+
+  flutter-mobile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Analyze & test Flutter mobile app
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test

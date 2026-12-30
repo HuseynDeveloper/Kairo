@@ -1,0 +1,340 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import net from "node:net";
+import dgram from "node:dgram";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createMintuConnectHost, decodeWsFrames, sanitizeFilename, extractOtpCode } from "./server.mjs";
+import { SUPPORTED_LANGUAGES, TRANSLATIONS } from "./i18n.mjs";
+
+function encodeClientFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  const mask = crypto.randomBytes(4);
+  const len = payload.length;
+  const header =
+    len < 126
+      ? Buffer.from([0x81, 0x80 | len])
+      : Buffer.from([0x81, 0x80 | 126, (len >> 8) & 0xff, len & 0xff]);
+  const masked = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i % 4];
+  return Buffer.concat([header, mask, masked]);
+}
+
+function connectWs(port) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, "127.0.0.1");
+    const key = crypto.randomBytes(16).toString("base64");
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    const queue = [];
+    let waiter = null;
+
+    sock.on("connect", () => {
+      sock.write(
+        [
+          "GET / HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Key: ${key}`,
+          "Sec-WebSocket-Version: 13",
+          "\r\n",
+        ].join("\r\n")
+      );
+    });
+
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const idx = buf.indexOf("\r\n\r\n");
+        if (idx === -1) return;
+        upgraded = true;
+        buf = buf.subarray(idx + 4);
+        resolve({
+          sendJson: (obj) => sock.write(encodeClientFrame(JSON.stringify(obj))),
+          nextJson: () =>
+            new Promise((res) => {
+              if (queue.length > 0) res(queue.shift());
+              else waiter = res;
+            }),
+          close: () => sock.destroy(),
+        });
+      }
+      if (buf.length > 0) {
+        const { messages, remaining } = decodeWsFrames(buf);
+        buf = remaining;
+        for (const m of messages) {
+          if (m.opcode === 0x01) {
+            const parsed = JSON.parse(m.data);
+            if (waiter) {
+              const fn = waiter;
+              waiter = null;
+              fn(parsed);
+            } else {
+              queue.push(parsed);
+            }
+          }
+        }
+      }
+    });
+    sock.on("error", reject);
+  });
+}
+
+test("Security: sanitizeFilename blocks path traversal and reserved Windows names", () => {
+  assert.equal(sanitizeFilename("../../Windows/System32/evil.exe"), "evil.exe");
+  assert.ok(sanitizeFilename("CON.txt").startsWith("drop-"));
+  assert.ok(sanitizeFilename("...").startsWith("drop-"));
+  assert.equal(sanitizeFilename("hello\0world.txt"), "helloworld.txt");
+});
+
+test("Features: Auto-OTP extraction (multi-language) and 25-language dictionary", () => {
+  assert.equal(extractOtpCode("Google", "Your verification code is G-482910"), "482910");
+  assert.equal(extractOtpCode("Kapital Bank", "Təsdiq kodunuz: 739104. Heç kimə verməyin."), "739104");
+  assert.equal(extractOtpCode("Telegram", "Login code: 591-204"), "591204");
+  assert.equal(extractOtpCode("Банк", "Код подтверждения 8842 для входа"), "8842");
+  assert.equal(extractOtpCode("Store", "Your order total is 2500 AZN in 2026"), null);
+  assert.equal(SUPPORTED_LANGUAGES.length, 25);
+  for (const lang of SUPPORTED_LANGUAGES) {
+    assert.ok(TRANSLATIONS[lang.code], `Missing translation for ${lang.code}`);
+  }
+});
+
+test("Mintu Connect Host: security auth, rate limit, Find PC/Phone, bidirectional Drop & Disconnect", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-sec-"));
+  const host = createMintuConnectHost({
+    wsPort: 0,
+    httpPort: 0,
+    udpPort: 0,
+    pin: "424242",
+    dropDir: tmpDir,
+    enableSystemBridge: false,
+  });
+  const info = await host.start();
+
+  try {
+    // 1. Dashboard + local offline fonts + security headers
+    const dashResp = await fetch(`http://127.0.0.1:${info.httpPort}/`);
+    assert.equal(dashResp.status, 200);
+    assert.equal(dashResp.headers.get("x-frame-options"), "DENY");
+    assert.equal(dashResp.headers.get("x-content-type-options"), "nosniff");
+    const dashHtml = await dashResp.text();
+    assert.ok(dashHtml.includes("424242"));
+    assert.ok(dashHtml.includes("Pair your phone"));
+
+    const fontResp = await fetch(`http://127.0.0.1:${info.httpPort}/fonts/inter-400.woff2`);
+    assert.equal(fontResp.status, 200);
+    assert.equal(fontResp.headers.get("content-type"), "font/woff2");
+
+    // 2. UDP discovery never leaks PIN
+    const discovered = await new Promise((resolve, reject) => {
+      const sock = dgram.createSocket("udp4");
+      const timer = setTimeout(() => {
+        sock.close();
+        reject(new Error("UDP timeout"));
+      }, 2000);
+      sock.on("message", (msg) => {
+        clearTimeout(timer);
+        sock.close();
+        resolve(JSON.parse(msg.toString("utf8")));
+      });
+      sock.send(Buffer.from("MINTU_CONNECT_DISCOVER"), info.udpPort, "127.0.0.1");
+    });
+    assert.equal(discovered.type, "mintu_connect_announce");
+    assert.equal(discovered.pin, undefined);
+
+    // 3. Unauthenticated upload MUST fail with 401
+    const unauthUpload = await fetch(`http://127.0.0.1:${info.httpPort}/upload`, {
+      method: "POST",
+      headers: { "x-file-name": "evil.txt" },
+      body: "nope",
+    });
+    assert.equal(unauthUpload.status, 401);
+
+    // 4. Unauthenticated WS commands MUST fail with 401
+    const client = await connectWs(info.wsPort);
+    client.sendJson({ v: 1, type: "lock_pc", payload: {} });
+    const unauthWs = await client.nextJson();
+    assert.equal(unauthWs.type, "error");
+    assert.equal(unauthWs.payload.code, 401);
+
+    // 5. Wrong PIN rejected
+    client.sendJson({ v: 1, type: "pair_req", payload: { pin: "000000", device_name: "Pixel 9" } });
+    const badAck = await client.nextJson();
+    assert.equal(badAck.payload.ok, false);
+
+    // 6. Valid PIN issues 64-char hex session token + pc_stats
+    client.sendJson({ v: 1, type: "pair_req", payload: { pin: "424242", device_name: "Pixel 9" } });
+    const goodAck = await client.nextJson();
+    assert.equal(goodAck.payload.ok, true);
+    const token = goodAck.payload.session_token;
+    assert.equal(token.length, 64);
+    assert.ok(goodAck.payload.pc_stats.ram_total_gb > 0);
+    // Drain initial photos_list_req & phone_ls_req pushed after pair_ack
+    const initPhotosReq = await client.nextJson();
+    assert.equal(initPhotosReq.type, "photos_list_req");
+    const initLsReq = await client.nextJson();
+    assert.equal(initLsReq.type, "phone_ls_req");
+
+    // 7. Authenticated Find PC, Lock PC, Open URL safety, Presenter, Screen Peek & Photos sync
+    client.sendJson({ v: 1, type: "ring_pc", payload: {} });
+    const ringAck = await client.nextJson();
+    assert.equal(ringAck.type, "find_ack");
+    assert.equal(ringAck.payload.action, "ring_pc");
+
+    client.sendJson({ v: 1, type: "lock_pc", payload: {} });
+    const lockAck = await client.nextJson();
+    assert.equal(lockAck.type, "security_ack");
+    assert.equal(lockAck.payload.action, "lock_pc");
+
+    // Reject unsafe URL schemes (file://, javascript:)
+    client.sendJson({ v: 1, type: "open_url", payload: { url: "file:///C:/Windows/win.ini" } });
+    const badUrl = await client.nextJson();
+    assert.equal(badUrl.type, "error");
+    assert.equal(badUrl.payload.code, 400);
+
+    client.sendJson({ v: 1, type: "open_url", payload: { url: "https://example.com" } });
+    const okUrl = await client.nextJson();
+    assert.equal(okUrl.type, "url_ack");
+    assert.equal(okUrl.payload.ok, true);
+
+    client.sendJson({ v: 1, type: "presenter", payload: { action: "next" } });
+    const presAck = await client.nextJson();
+    assert.equal(presAck.type, "presenter_ack");
+    assert.equal(presAck.payload.action, "next");
+
+    client.sendJson({ v: 1, type: "peek_screen_req", payload: {} });
+    const scrFrame = await client.nextJson();
+    assert.equal(scrFrame.type, "pc_screen_frame");
+
+    client.sendJson({ v: 1, type: "quick_action", payload: { action: "screen_off" } });
+    const qaAck = await client.nextJson();
+    assert.equal(qaAck.type, "security_ack");
+    assert.equal(qaAck.payload.action, "screen_off");
+
+    // Auto-OTP notification auto-captures OTP into clipboard
+    client.sendJson({
+      v: 1,
+      type: "notification",
+      payload: { app_name: "Bank", title: "SMS", body: "Təsdiq kodunuz: 618492" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.state.lastClipboard, "618492");
+
+    // Camera OCR text sync
+    client.sendJson({ v: 1, type: "ocr_text", payload: { text: "Scanned Invoice #99" } });
+    const ocrAck = await client.nextJson();
+    assert.equal(ocrAck.type, "ocr_ack");
+    assert.equal(host.state.lastClipboard, "Scanned Invoice #99");
+
+    // App Volume Mixer session query
+    client.sendJson({ v: 1, type: "audio_sessions_req", payload: {} });
+    const mixerMsg = await client.nextJson();
+    assert.equal(mixerMsg.type, "audio_sessions");
+    assert.ok(Array.isArray(mixerMsg.payload.sessions));
+
+    // Guest Web Drop: wrong PIN -> 401, valid PIN -> 200
+    const gStart = await (await fetch(`http://127.0.0.1:${info.httpPort}/api/guest-session`, { method: "POST" })).json();
+    assert.equal(gStart.ok, true);
+    const gBad = await fetch(`http://127.0.0.1:${info.httpPort}/guest/${gStart.id}/upload`, {
+      method: "POST",
+      headers: { "x-guest-pin": "0000", "x-file-name": "guest.txt" },
+      body: "blocked",
+    });
+    assert.equal(gBad.status, 401);
+    const gGood = await fetch(`http://127.0.0.1:${info.httpPort}/guest/${gStart.id}/upload`, {
+      method: "POST",
+      headers: { "x-guest-pin": gStart.pin, "x-file-name": "guest-iphone.txt" },
+      body: "Hello from iPhone browser!",
+    });
+    assert.equal(gGood.status, 200);
+    await fetch(`http://127.0.0.1:${info.httpPort}/api/guest-close`, { method: "POST" });
+
+    // 8. Authenticated Phone -> PC File Upload
+    const authUpload = await fetch(`http://127.0.0.1:${info.httpPort}/upload`, {
+      method: "POST",
+      headers: { "x-file-name": "../../secret-note.txt", "x-mintu-token": token },
+      body: "Mintu secure drop",
+    });
+    assert.equal(authUpload.status, 200);
+    const upJson = await authUpload.json();
+    assert.equal(upJson.name, "secret-note.txt");
+    const fileEvt = await client.nextJson();
+    assert.equal(fileEvt.type, "file_received");
+
+    // 9. PC -> Phone File Push & authenticated download
+    const pushResp = await fetch(`http://127.0.0.1:${info.httpPort}/api/push-file`, {
+      method: "POST",
+      headers: { "x-file-name": "from-pc.txt" },
+      body: "Hello phone from PC",
+    });
+    assert.equal(pushResp.status, 200);
+    const pushJson = await pushResp.json();
+    const offerEvt = await client.nextJson();
+    assert.equal(offerEvt.type, "pc_file_offer");
+    assert.equal(offerEvt.payload.id, pushJson.id);
+
+    const noTokenDl = await fetch(`http://127.0.0.1:${info.httpPort}/pc-drop/${pushJson.id}`);
+    assert.equal(noTokenDl.status, 401);
+
+    const okDl = await fetch(`http://127.0.0.1:${info.httpPort}/pc-drop/${pushJson.id}`, {
+      headers: { "x-mintu-token": token },
+    });
+    assert.equal(okDl.status, 200);
+    assert.equal(await okDl.text(), "Hello phone from PC");
+
+    // 10. PC -> Phone Ring & Disconnect revokes token immediately
+    await fetch(`http://127.0.0.1:${info.httpPort}/api/ring-phone`, { method: "POST" });
+    const ringPhoneEvt = await client.nextJson();
+    assert.equal(ringPhoneEvt.type, "ring_phone");
+
+    const discResp = await fetch(`http://127.0.0.1:${info.httpPort}/api/disconnect`, { method: "POST" });
+    assert.equal(discResp.status, 200);
+    const discEvt = await client.nextJson();
+    assert.equal(discEvt.type, "disconnected");
+
+    // Old token MUST be revoked immediately after disconnect
+    const revokedUpload = await fetch(`http://127.0.0.1:${info.httpPort}/upload`, {
+      method: "POST",
+      headers: { "x-file-name": "after-revoke.txt", "x-mintu-token": token },
+      body: "blocked",
+    });
+    assert.equal(revokedUpload.status, 401);
+    client.close();
+  } finally {
+    await host.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Security: PIN brute-force rate limiting locks out after 5 failed attempts", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-rl-"));
+  const host = createMintuConnectHost({
+    wsPort: 0,
+    httpPort: 0,
+    udpPort: null,
+    pin: "987654",
+    dropDir: tmpDir,
+    enableSystemBridge: false,
+  });
+  const info = await host.start();
+  try {
+    const client = await connectWs(info.wsPort);
+    for (let i = 0; i < 5; i++) {
+      client.sendJson({ v: 1, type: "pair_req", payload: { pin: "111111" } });
+      const res = await client.nextJson();
+      assert.equal(res.payload.ok, false);
+    }
+    // 6th attempt even with valid PIN is blocked by rate limit
+    client.sendJson({ v: 1, type: "pair_req", payload: { pin: "987654" } });
+    const locked = await client.nextJson();
+    assert.equal(locked.payload.ok, false);
+    assert.ok(String(locked.payload.error).includes("Too many failed attempts"));
+    client.close();
+  } finally {
+    await host.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

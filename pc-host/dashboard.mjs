@@ -1414,6 +1414,14 @@ export function renderDashboardHtml({
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></svg>
             <span class="nav-label-wrap"><span>Screen Mirror</span></span>
           </button>
+          <button type="button" class="nav-btn" data-tab="remote-pc">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+            <span class="nav-label-wrap"><span>Remote PC</span></span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="webcam">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2"/></svg>
+            <span class="nav-label-wrap"><span>Webcam</span></span>
+          </button>
           <button type="button" class="nav-btn" data-tab="notes">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
             <span class="nav-label-wrap"><span>Notes &amp; Macros</span></span>
@@ -1449,6 +1457,10 @@ export function renderDashboardHtml({
         <div class="alert-bar hidden" id="pc-ring-banner">
           <span>Find My PC alarm is ringing.</span>
           <button type="button" class="secondary-btn" id="btn-stop-ring-pc">Stop alarm</button>
+        </div>
+        <div class="alert-bar hidden" id="remote-active-banner" style="background:rgba(220,38,38,0.12);border-bottom:1px solid rgba(220,38,38,0.28);color:#DC2626;">
+          <span id="remote-active-text">Remote desktop control is active.</span>
+          <button type="button" class="secondary-btn" id="btn-stop-remote-control">Stop Remote Control</button>
         </div>
 
         <!-- PAIRING BANNER (VISIBLE WHEN DISCONNECTED) -->
@@ -1589,11 +1601,24 @@ export function renderDashboardHtml({
           </div>
         </div>
 
-        <!-- TAB 4: MESSAGES -->
+        <!-- TAB 4: MESSAGES & OPT-IN 2-WAY SMS -->
         <div class="view-body hidden" id="view-messages">
           <div class="tab-pane">
             <div class="sub-header">
-              <h3 class="section-title">Messages &amp; Notifications</h3>
+              <h3 class="section-title" id="title-sms">SMS Messages</h3>
+              <button type="button" class="secondary-btn" id="btn-sms-refresh" disabled>Refresh SMS</button>
+            </div>
+            <form class="macro-form" id="sms-send-form" style="margin-top:0;margin-bottom:12px;">
+              <input type="tel" id="sms-addr" placeholder="Phone number (+994...)" style="width:170px;" />
+              <input type="text" id="sms-body" placeholder="Type SMS message..." style="flex:1;" />
+              <button type="submit" class="primary-btn" id="btn-sms-send" disabled>Send SMS</button>
+            </form>
+            <div id="sms-list" style="margin-bottom:18px;">
+              <p class="empty-line">Grant SMS permission on your phone and click Refresh SMS.</p>
+            </div>
+
+            <div class="sub-header">
+              <h3 class="section-title">Notifications</h3>
             </div>
             <div id="full-messages">
               <p class="empty-line">Enable Notification Sync on your phone to view and reply here.</p>
@@ -1601,7 +1626,7 @@ export function renderDashboardHtml({
           </div>
         </div>
 
-        <!-- TAB 5: LIVE PHONE SCREEN MIRROR -->
+        <!-- TAB 5: INTERACTIVE PHONE SCREEN MIRROR & REMOTE CONTROL -->
         <div class="view-body hidden" id="view-mirror">
           <div class="tab-pane">
             <div class="sub-header">
@@ -1612,9 +1637,71 @@ export function renderDashboardHtml({
                 <a class="secondary-btn hidden" id="btn-save-mirror" href="/api/phone-screen.jpg" download="KairoPhoneScreen.jpg" style="text-decoration:none;display:inline-flex;align-items:center;">Save Snapshot</a>
               </div>
             </div>
-            <div class="mirror-stage" id="mirror-stage">
-              <p class="empty-line" id="mirror-empty">Start Screen Mirror from here or your phone to stream live over local Wi-Fi.</p>
-              <img class="mirror-img hidden" id="mirror-img" alt="Phone Screen" />
+            <div class="mirror-stage" id="mirror-stage" style="flex-direction:column;gap:10px;">
+              <p class="empty-line" id="mirror-empty">Start Screen Mirror to view &amp; control your phone interactively from PC (enable Kairo Remote Control in Android Accessibility settings for touch control).</p>
+              <img class="mirror-img hidden" id="mirror-img" alt="Phone Screen" style="cursor:pointer;user-select:none;" draggable="false" />
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;">
+                <button type="button" class="secondary-btn" id="btn-phone-back" disabled>Back</button>
+                <button type="button" class="secondary-btn" id="btn-phone-home" disabled>Home</button>
+                <button type="button" class="secondary-btn" id="btn-phone-recents" disabled>Recents</button>
+                <form id="phone-type-form" style="display:flex;gap:6px;">
+                  <input type="text" id="phone-type-input" class="filter-input" placeholder="Type on phone..." style="width:170px;" />
+                  <button type="submit" class="primary-btn" id="btn-phone-type" disabled>Type</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 5B: ANYDESK-STYLE REMOTE PC (PC -> PC CONTROL) -->
+        <div class="view-body hidden" id="view-remote-pc">
+          <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-remote-pc">Remote PC (AnyDesk Mode)</h3>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="secondary-btn" id="btn-p2p-discover">Find PCs on Wi-Fi</button>
+                <input type="file" id="p2p-file-input" class="hidden" />
+                <button type="button" class="secondary-btn hidden" id="btn-p2p-file">Send File to PC</button>
+                <button type="button" class="secondary-btn hidden" id="btn-p2p-disconnect">Disconnect</button>
+              </div>
+            </div>
+            <form class="macro-form" id="p2p-connect-form" style="margin-top:0;margin-bottom:10px;">
+              <input type="text" id="p2p-host" placeholder="Remote PC IP (e.g. 192.168.1.50)" style="width:190px;" />
+              <input type="text" id="p2p-pin" placeholder="6-digit PIN" maxlength="6" style="width:110px;" />
+              <button type="submit" class="primary-btn" id="btn-p2p-connect">Connect PC</button>
+              <span style="font-size:12px;color:var(--secondary);align-self:center;" id="p2p-status-text">Not connected · AES-256-GCM encrypted</span>
+            </form>
+            <div id="p2p-discovered-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+            <div class="mirror-stage" id="p2p-stage" style="flex-direction:column;gap:8px;">
+              <p class="empty-line" id="p2p-empty">Discover another Kairo PC on LAN or enter its IP + 6-digit PIN for live interactive remote desktop control.</p>
+              <img class="mirror-img hidden" id="p2p-img" alt="Remote PC Screen" style="cursor:crosshair;max-height:430px;user-select:none;" draggable="false" />
+              <form id="p2p-type-form" class="hidden" style="display:flex;gap:6px;width:100%;max-width:520px;">
+                <input type="text" id="p2p-type-input" class="filter-input" placeholder="Type text onto remote PC..." />
+                <button type="submit" class="primary-btn">Type</button>
+                <button type="button" class="secondary-btn" id="btn-p2p-enter">Enter</button>
+                <button type="button" class="secondary-btn" id="btn-p2p-bs">Backspace</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 5C: WIRELESS PHONE WEBCAM (OBS / BROWSER MJPEG) -->
+        <div class="view-body hidden" id="view-webcam">
+          <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-webcam">Wireless Phone Webcam</h3>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="primary-btn" id="btn-cam-start" disabled>Start Camera</button>
+                <button type="button" class="secondary-btn" id="btn-cam-flip" disabled>Flip Front/Back</button>
+                <button type="button" class="secondary-btn" id="btn-cam-stop" disabled>Stop</button>
+              </div>
+            </div>
+            <div style="font-size:12px;color:var(--secondary);margin-bottom:10px;">
+              OBS / Browser MJPEG Stream URL: <code style="color:var(--accent);">http://127.0.0.1:${httpPort}/api/phone-cam.mjpeg</code>
+            </div>
+            <div class="mirror-stage">
+              <p class="empty-line" id="webcam-empty">Click Start Camera to stream your phone camera wirelessly to PC or OBS.</p>
+              <img class="mirror-img hidden" id="webcam-img" alt="Phone Webcam" />
             </div>
           </div>
         </div>
@@ -1652,9 +1739,26 @@ export function renderDashboardHtml({
           </div>
         </div>
 
-        <!-- TAB 7: TRUSTED DEVICES & STORAGE -->
+        <!-- TAB 7: TRUSTED DEVICES, AUTOMATIONS & SECURITY -->
         <div class="view-body hidden" id="view-devices">
           <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-automations">Automations &amp; Security</h3>
+            </div>
+            <div class="macro-grid" style="margin-bottom:18px;">
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Local Wi-Fi AES-256-GCM</span>
+                <input type="checkbox" id="chk-lan-e2e" checked />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Auto Photo Backup</span>
+                <input type="checkbox" id="chk-auto-backup" />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Battery 100% Full Alert</span>
+                <input type="checkbox" id="chk-bat-full" checked />
+              </label>
+            </div>
             <div class="sub-header">
               <h3 class="section-title" id="title-trusted-devices">Trusted Devices</h3>
               <button type="button" class="secondary-btn" id="btn-clear-cache">Clear Cache</button>
@@ -1818,6 +1922,33 @@ export function renderDashboardHtml({
     const qrModalBox = document.getElementById("qr-modal-box");
     const qrModalPreview = document.getElementById("qr-modal-preview");
 
+    const remoteActiveBanner = document.getElementById("remote-active-banner");
+    const remoteActiveText = document.getElementById("remote-active-text");
+    const btnStopRemoteControl = document.getElementById("btn-stop-remote-control");
+    const btnSmsRefresh = document.getElementById("btn-sms-refresh");
+    const btnSmsSend = document.getElementById("btn-sms-send");
+    const smsListEl = document.getElementById("sms-list");
+    const btnPhoneBack = document.getElementById("btn-phone-back");
+    const btnPhoneHome = document.getElementById("btn-phone-home");
+    const btnPhoneRecents = document.getElementById("btn-phone-recents");
+    const btnPhoneType = document.getElementById("btn-phone-type");
+    const btnCamStart = document.getElementById("btn-cam-start");
+    const btnCamFlip = document.getElementById("btn-cam-flip");
+    const btnCamStop = document.getElementById("btn-cam-stop");
+    const webcamEmpty = document.getElementById("webcam-empty");
+    const webcamImg = document.getElementById("webcam-img");
+    const p2pImg = document.getElementById("p2p-img");
+    const p2pEmpty = document.getElementById("p2p-empty");
+    const p2pStatusText = document.getElementById("p2p-status-text");
+    const p2pDiscoveredBar = document.getElementById("p2p-discovered-bar");
+    const p2pTypeForm = document.getElementById("p2p-type-form");
+    const btnP2pDisconnect = document.getElementById("btn-p2p-disconnect");
+    const btnP2pFile = document.getElementById("btn-p2p-file");
+    const p2pFileInput = document.getElementById("p2p-file-input");
+    const chkLanE2e = document.getElementById("chk-lan-e2e");
+    const chkAutoBackup = document.getElementById("chk-auto-backup");
+    const chkBatFull = document.getElementById("chk-bat-full");
+
     const I18N = ${JSON.stringify(TRANSLATIONS)};
     const LANG_LIST = ${JSON.stringify(SUPPORTED_LANGUAGES)};
     const RTL_LANGS = new Set(${JSON.stringify(rtlCodes)});
@@ -1829,7 +1960,10 @@ export function renderDashboardHtml({
     let lastState = null;
     let fileFilter = "all";
     let lastMirrorSeq = 0;
+    let lastP2pSeq = 0;
+    let lastWebcamActive = false;
     let currentRinger = "normal";
+    let webcamFacing = "back";
 
     function tr(key) {
       return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -1849,8 +1983,16 @@ export function renderDashboardHtml({
       if (fileSpans[1]) fileSpans[1].textContent = tr("browse_phone");
       setTabTxt("messages", "messages");
       setTabTxt("mirror", "screen_mirror");
+      setTabTxt("remote-pc", "remote_pc");
+      setTabTxt("webcam", "webcam");
       setTabTxt("notes", "notes_macros");
       setTabTxt("devices", "devices");
+      const setIdTxt = (id, key) => { const e = document.getElementById(id); if (e) e.textContent = tr(key); };
+      setIdTxt("title-remote-pc", "remote_pc");
+      setIdTxt("title-webcam", "webcam");
+      setIdTxt("title-automations", "automations");
+      setIdTxt("title-sms", "sms_title");
+      setIdTxt("btn-stop-remote-control", "stop_remote");
       btnRingPhone.querySelector("span").textContent = tr("ring_phone");
       btnLockPhone.querySelector("span").textContent = tr("lock_phone");
       btnTakePhoto.querySelector("span").textContent = tr("take_photo");
@@ -1938,7 +2080,7 @@ export function renderDashboardHtml({
       document.querySelectorAll(".nav-btn").forEach((b) => {
         b.classList.toggle("active", b.getAttribute("data-tab") === tab);
       });
-      ["overview", "photos", "files", "messages", "mirror", "notes", "devices"].forEach((t) => {
+      ["overview", "photos", "files", "messages", "mirror", "remote-pc", "webcam", "notes", "devices"].forEach((t) => {
         const el = document.getElementById("view-" + t);
         if (el) el.classList.toggle("hidden", t !== tab);
       });
@@ -2134,10 +2276,98 @@ export function renderDashboardHtml({
       [
         btnRingPhone, btnLockPhone, btnTakePhoto, btnOpenUrl,
         btnAttach, btnSendClip, btnSendClipImg, btnTorch, btnRinger,
-        btnDialToggle, btnStartMirror, btnStopMirror
+        btnDialToggle, btnStartMirror, btnStopMirror,
+        btnSmsRefresh, btnSmsSend, btnPhoneBack, btnPhoneHome, btnPhoneRecents, btnPhoneType,
+        btnCamStart, btnCamFlip, btnCamStop
       ].forEach((b) => {
         if (b) b.disabled = !isOnline;
       });
+
+      // Remote desktop safety kill-switch banner
+      if (st.remoteControlBy) {
+        remoteActiveBanner.classList.remove("hidden");
+        remoteActiveText.textContent = "Remote desktop control active: " + st.remoteControlBy;
+      } else {
+        remoteActiveBanner.classList.add("hidden");
+      }
+
+      // Automations checkboxes
+      if (st.automations) {
+        chkLanE2e.checked = Boolean(st.automations.lanEncryption);
+        chkAutoBackup.checked = Boolean(st.automations.autoPhotoBackup);
+        chkBatFull.checked = Boolean(st.automations.batteryFullAlert);
+      }
+
+      // SMS list
+      const sms = st.smsThreads || [];
+      if (sms.length > 0) {
+        smsListEl.innerHTML = sms
+          .map(
+            (s) =>
+              '<div class="act-row"><div class="act-top"><span class="act-app"><span>' +
+              esc(s.name || s.address) +
+              '</span></span><span class="act-time">' +
+              esc(fmtTime(s.date_ts)) +
+              '</span></div><div class="act-body">' +
+              esc(s.body) +
+              "</div></div>"
+          )
+          .join("");
+      }
+
+      // Wireless Phone Webcam MJPEG
+      if (st.webcamActive && !lastWebcamActive) {
+        lastWebcamActive = true;
+        webcamEmpty.classList.add("hidden");
+        webcamImg.classList.remove("hidden");
+        webcamImg.src = "/api/phone-cam.mjpeg?t=" + Date.now();
+      } else if (!st.webcamActive && lastWebcamActive) {
+        lastWebcamActive = false;
+        webcamImg.classList.add("hidden");
+        webcamImg.src = "";
+        webcamEmpty.classList.remove("hidden");
+      }
+
+      // AnyDesk PC -> PC Remote Desktop viewer
+      if (st.p2p) {
+        const p2pOn = Boolean(st.p2p.connected);
+        btnP2pDisconnect.classList.toggle("hidden", !p2pOn);
+        btnP2pFile.classList.toggle("hidden", !p2pOn);
+        p2pTypeForm.classList.toggle("hidden", !p2pOn);
+        p2pStatusText.textContent = p2pOn
+          ? "Connected to " + st.p2p.hostName + " (" + st.p2p.host + ") · AES-256-GCM"
+          : "Not connected · AES-256-GCM encrypted";
+        if (p2pOn && st.p2p.frameSeq && st.p2p.frameSeq !== lastP2pSeq) {
+          lastP2pSeq = st.p2p.frameSeq;
+          p2pEmpty.classList.add("hidden");
+          p2pImg.classList.remove("hidden");
+          p2pImg.src = "/api/p2p-frame.jpg?s=" + st.p2p.frameSeq;
+        } else if (!p2pOn) {
+          p2pImg.classList.add("hidden");
+          p2pEmpty.classList.remove("hidden");
+        }
+        const disc = st.p2p.discovered || [];
+        if (disc.length > 0) {
+          p2pDiscoveredBar.innerHTML = disc
+            .map(
+              (h) =>
+                '<button type="button" class="mini-pill" data-p2p-pick="' +
+                esc(h.lan_ip) +
+                '">' +
+                esc(h.host_name) +
+                " (" +
+                esc(h.lan_ip) +
+                ")</button>"
+            )
+            .join("");
+          p2pDiscoveredBar.querySelectorAll("[data-p2p-pick]").forEach((b) => {
+            b.addEventListener("click", () => {
+              document.getElementById("p2p-host").value = b.getAttribute("data-p2p-pick");
+              document.getElementById("p2p-pin").focus();
+            });
+          });
+        }
+      }
 
       // Phone Quick Telemetry
       if (st.phoneTelemetry && isOnline) {
@@ -2572,6 +2802,123 @@ export function renderDashboardHtml({
     document.getElementById("btn-clear-cache").addEventListener("click", () => {
       fetch("/api/clear-sent-cache", { method: "POST" });
     });
+
+    // Safety kill switch for incoming remote desktop control
+    btnStopRemoteControl.addEventListener("click", () => {
+      fetch("/api/stop-remote-control", { method: "POST" });
+    });
+
+    // Interactive Phone Screen Mirror Touch/Swipe + Nav + Type
+    let phoneDragStart = null;
+    mirrorImg.addEventListener("pointerdown", (e) => {
+      const r = mirrorImg.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      phoneDragStart = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+    });
+    mirrorImg.addEventListener("pointerup", (e) => {
+      if (!phoneDragStart) return;
+      const r = mirrorImg.getBoundingClientRect();
+      const ex = (e.clientX - r.left) / Math.max(1, r.width);
+      const ey = (e.clientY - r.top) / Math.max(1, r.height);
+      const dist = Math.hypot(ex - phoneDragStart.x, ey - phoneDragStart.y);
+      const payload = dist > 0.04
+        ? { action: "swipe", x1: phoneDragStart.x, y1: phoneDragStart.y, x2: ex, y2: ey }
+        : { action: "tap", x: ex, y: ey };
+      phoneDragStart = null;
+      fetch("/api/phone-input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    });
+    btnPhoneBack.addEventListener("click", () => fetch("/api/phone-input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "back" }) }));
+    btnPhoneHome.addEventListener("click", () => fetch("/api/phone-input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "home" }) }));
+    btnPhoneRecents.addEventListener("click", () => fetch("/api/phone-input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "recents" }) }));
+    document.getElementById("phone-type-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = document.getElementById("phone-type-input");
+      if (!inp.value) return;
+      fetch("/api/phone-input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "type", text: inp.value }) });
+      inp.value = "";
+    });
+
+    // AnyDesk-Style PC -> PC Remote Control
+    document.getElementById("btn-p2p-discover").addEventListener("click", () => fetch("/api/p2p-discover", { method: "POST" }));
+    document.getElementById("p2p-connect-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      fetch("/api/p2p-connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          host: document.getElementById("p2p-host").value.trim(),
+          pin: document.getElementById("p2p-pin").value.trim(),
+        }),
+      });
+    });
+    btnP2pDisconnect.addEventListener("click", () => fetch("/api/p2p-disconnect", { method: "POST" }));
+    btnP2pFile.addEventListener("click", () => p2pFileInput.click());
+    p2pFileInput.addEventListener("change", async () => {
+      const f = p2pFileInput.files && p2pFileInput.files[0];
+      if (!f) return;
+      await fetch("/api/p2p-send-file", { method: "POST", headers: { "x-file-name": encodeURIComponent(f.name) }, body: f });
+      p2pFileInput.value = "";
+    });
+    const sendP2p = (type, payload) => fetch("/api/p2p-input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, payload }) });
+    p2pImg.addEventListener("click", (e) => {
+      const r = p2pImg.getBoundingClientRect();
+      sendP2p("pc_remote_click_norm", { x: (e.clientX - r.left) / Math.max(1, r.width), y: (e.clientY - r.top) / Math.max(1, r.height), button: "left" });
+    });
+    p2pImg.addEventListener("dblclick", (e) => {
+      const r = p2pImg.getBoundingClientRect();
+      sendP2p("pc_remote_click_norm", { x: (e.clientX - r.left) / Math.max(1, r.width), y: (e.clientY - r.top) / Math.max(1, r.height), button: "double" });
+    });
+    p2pImg.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const r = p2pImg.getBoundingClientRect();
+      sendP2p("pc_remote_click_norm", { x: (e.clientX - r.left) / Math.max(1, r.width), y: (e.clientY - r.top) / Math.max(1, r.height), button: "right" });
+    });
+    p2pImg.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      sendP2p("mouse_scroll", { dy: e.deltaY < 0 ? 160 : -160 });
+    });
+    p2pTypeForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = document.getElementById("p2p-type-input");
+      if (!inp.value) return;
+      sendP2p("key_type", { text: inp.value });
+      inp.value = "";
+    });
+    document.getElementById("btn-p2p-enter").addEventListener("click", () => sendP2p("key_special", { key: "enter" }));
+    document.getElementById("btn-p2p-bs").addEventListener("click", () => sendP2p("key_special", { key: "backspace" }));
+
+    // Wireless Phone Webcam controls
+    btnCamStart.addEventListener("click", () => fetch("/api/phone-webcam", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start", facing: webcamFacing }) }));
+    btnCamStop.addEventListener("click", () => fetch("/api/phone-webcam", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) }));
+    btnCamFlip.addEventListener("click", () => {
+      webcamFacing = webcamFacing === "back" ? "front" : "back";
+      fetch("/api/phone-webcam", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start", facing: webcamFacing }) });
+    });
+
+    // Opt-in 2-Way SMS
+    btnSmsRefresh.addEventListener("click", () => fetch("/api/sms-refresh", { method: "POST" }));
+    document.getElementById("sms-send-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const addr = document.getElementById("sms-addr").value.trim();
+      const body = document.getElementById("sms-body").value.trim();
+      if (!addr || !body) return;
+      await fetch("/api/sms-send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address: addr, body }) });
+      document.getElementById("sms-body").value = "";
+    });
+
+    // Local Smart Automations & LAN E2E
+    const pushAutomations = () => fetch("/api/automations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        lanEncryption: chkLanE2e.checked,
+        autoPhotoBackup: chkAutoBackup.checked,
+        batteryFullAlert: chkBatFull.checked,
+      }),
+    });
+    chkLanE2e.addEventListener("change", pushAutomations);
+    chkAutoBackup.addEventListener("change", pushAutomations);
+    chkBatFull.addEventListener("change", pushAutomations);
 
     btnCopyLatest.addEventListener("click", () => {
       if (lastState?.lastClipboard) {

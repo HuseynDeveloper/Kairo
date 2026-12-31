@@ -1083,8 +1083,36 @@ const EXTRA_DESKTOP_KEYS = {
   el: { screen_mirror: "Κατοπτρισμός", notes_macros: "Σημειώσεις & Μακρο", devices: "Συσκευές", send_clip_img: "Εικόνα προχείρου", show_qr: "Εμφάνιση QR", flashlight: "Φακός", dial_phone: "Κλήση", search_files: "Αναζήτηση αρχείων...", filter_all: "Όλα", filter_images: "Εικόνες", filter_docs: "Έγγραφα", filter_archives: "Αρχεία", drop_anywhere: "Σύρετε αρχεία εδώ για αποστολή", start_mirror: "Έναρξη", stop_mirror: "Διακοπή", save_snapshot: "Αποθήκευση", shared_notes: "Κοινές σημειώσεις", custom_macros: "Μακροεντολές PC", add_macro: "Προσθήκη", trusted_devices: "Έμπιστες συσκευές", rename: "Μετονομασία", revoke: "Ανάκληση", clear_cache: "Καθαρισμός", phone_controls: "Έλεγχος τηλεφώνου" },
 };
 
+const EXTRA_DESKTOP_V2 = {
+  en: { remote_pc: "Remote PC", webcam: "Webcam", automations: "Automations & Security", sms_title: "SMS Messages", stop_remote: "Stop Remote Control" },
+  az: { remote_pc: "Uzaq PC (AnyDesk)", webcam: "Veb-Kamera", automations: "Avtomatlaşdırma və Təhlükəsizlik", sms_title: "SMS Mesajlar", stop_remote: "İdarəni Dayandır" },
+  tr: { remote_pc: "Uzak PC (AnyDesk)", webcam: "Web Kamerası", automations: "Otomasyon ve Güvenlik", sms_title: "SMS Mesajları", stop_remote: "Kontrolü Durdur" },
+  ru: { remote_pc: "Удалённый ПК", webcam: "Веб-камера", automations: "Автоматизация и защита", sms_title: "SMS Сообщения", stop_remote: "Остановить управление" },
+  de: { remote_pc: "Fernzugriff PC", webcam: "Webcam", automations: "Automatisierung & Schutz", sms_title: "SMS-Nachrichten", stop_remote: "Steuerung stoppen" },
+  fr: { remote_pc: "PC à distance", webcam: "Webcam", automations: "Automatisation & Sécurité", sms_title: "Messages SMS", stop_remote: "Arrêter le contrôle" },
+  es: { remote_pc: "PC Remoto", webcam: "Cámara Web", automations: "Automatización y Seguridad", sms_title: "Mensajes SMS", stop_remote: "Detener control" },
+  it: { remote_pc: "PC Remoto", webcam: "Webcam", automations: "Automazione e Sicurezza", sms_title: "Messaggi SMS", stop_remote: "Ferma controllo" },
+  pt: { remote_pc: "PC Remoto", webcam: "Webcam", automations: "Automação e Segurança", sms_title: "Mensagens SMS", stop_remote: "Parar controle" },
+  nl: { remote_pc: "Externe PC", webcam: "Webcam", automations: "Automatisering & Beveiliging", sms_title: "SMS-berichten", stop_remote: "Stop bediening" },
+  pl: { remote_pc: "Zdalny PC", webcam: "Kamera", automations: "Automatyzacja i Ochrona", sms_title: "Wiadomości SMS", stop_remote: "Zatrzymaj kontrolę" },
+  uk: { remote_pc: "Віддалений ПК", webcam: "Веб-камера", automations: "Автоматизація та захист", sms_title: "SMS Повідомлення", stop_remote: "Зупинити керування" },
+  ar: { remote_pc: "التحكم بحاسوب آخر", webcam: "كاميرا ويب", automations: "الأتمتة والأمان", sms_title: "رسائل SMS", stop_remote: "إيقاف التحكم" },
+  fa: { remote_pc: "کنترل کامپیوتر دیگر", webcam: "وب‌کم", automations: "اتوماسیون و امنیت", sms_title: "پیامک‌های SMS", stop_remote: "توقف کنترل" },
+  zh: { remote_pc: "远程电脑", webcam: "无线摄像头", automations: "自动化与安全", sms_title: "短信", stop_remote: "停止远程控制" },
+  ja: { remote_pc: "リモートPC", webcam: "Webカメラ", automations: "自動化とセキュリティ", sms_title: "SMSメッセージ", stop_remote: "操作を停止" },
+  ko: { remote_pc: "원격 PC", webcam: "웹캠", automations: "자동화 및 보안", sms_title: "SMS 메시지", stop_remote: "원격 제어 중지" },
+  hi: { remote_pc: "रिमोट PC", webcam: "वेबकैम", automations: "ऑटोमेशन और सुरक्षा", sms_title: "SMS संदेश", stop_remote: "नियंत्रण रोकें" },
+  id: { remote_pc: "PC Jarak Jauh", webcam: "Webcam", automations: "Otomatisasi & Keamanan", sms_title: "Pesan SMS", stop_remote: "Hentikan Kontrol" },
+  vi: { remote_pc: "Điều khiển PC", webcam: "Webcam", automations: "Tự động hóa & Bảo mật", sms_title: "Tin nhắn SMS", stop_remote: "Dừng điều khiển" },
+  th: { remote_pc: "ควบคุม PC ระยะไกล", webcam: "เว็บแคม", automations: "อัตโนมัติและความปลอดภัย", sms_title: "ข้อความ SMS", stop_remote: "หยุดการควบคุม" },
+  sv: { remote_pc: "Fjärr-PC", webcam: "Webbkamera", automations: "Automatisering & Säkerhet", sms_title: "SMS-meddelanden", stop_remote: "Stoppa fjärrstyrning" },
+  ro: { remote_pc: "PC la distanță", webcam: "Webcam", automations: "Automatizare și Securitate", sms_title: "Mesaje SMS", stop_remote: "Oprește controlul" },
+  cs: { remote_pc: "Vzdálené PC", webcam: "Webkamera", automations: "Automatizace a zabezpečení", sms_title: "SMS zprávy", stop_remote: "Zastavit ovládání" },
+  el: { remote_pc: "Απομακρυσμένο PC", webcam: "Κάμερα Web", automations: "Αυτοματισμοί & Ασφάλεια", sms_title: "Μηνύματα SMS", stop_remote: "Διακοπή ελέγχου" },
+};
+
 for (const [code, extra] of Object.entries(EXTRA_DESKTOP_KEYS)) {
-  if (TRANSLATIONS[code]) Object.assign(TRANSLATIONS[code], extra);
+  if (TRANSLATIONS[code]) Object.assign(TRANSLATIONS[code], extra, EXTRA_DESKTOP_V2[code] || {});
 }
 
 export function isSupportedLanguage(code) {

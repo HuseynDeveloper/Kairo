@@ -11,9 +11,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.ImageFormat
 import android.graphics.PixelFormat
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -33,9 +37,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.StatFs
+import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.provider.Telephony
+import android.telephony.SmsManager
 import android.util.Base64
 import android.util.Size
 import com.google.mlkit.vision.common.InputImage
@@ -73,6 +80,13 @@ class MainActivity : FlutterActivity() {
     private var imageReader: ImageReader? = null
     private var mirrorThread: HandlerThread? = null
     private var lastFrameSentMs: Long = 0L
+
+    private var webcamDevice: CameraDevice? = null
+    private var webcamSession: CameraCaptureSession? = null
+    private var webcamReader: ImageReader? = null
+    private var webcamThread: HandlerThread? = null
+    private var lastCamSentMs: Long = 0L
+    private val reqSmsPerm = 4814
 
     private val allowedFolders = setOf("Download", "DCIM", "Documents", "Pictures")
 
@@ -286,6 +300,64 @@ class MainActivity : FlutterActivity() {
                 "getPhoneTelemetry" -> {
                     result.success(readPhoneTelemetry())
                 }
+                "isRemoteControlActive" -> {
+                    result.success(KairoRemoteInputBus.isActive())
+                }
+                "openAccessibilitySettings" -> {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    result.success(true)
+                }
+                "dispatchPhoneInput" -> {
+                    val act = call.argument<String>("action") ?: ""
+                    val ok = when (act) {
+                        "tap" -> KairoRemoteInputBus.tapNormalized(
+                            (call.argument<Number>("x") ?: 0.5).toDouble(),
+                            (call.argument<Number>("y") ?: 0.5).toDouble()
+                        )
+                        "swipe" -> KairoRemoteInputBus.swipeNormalized(
+                            (call.argument<Number>("x1") ?: 0.5).toDouble(),
+                            (call.argument<Number>("y1") ?: 0.5).toDouble(),
+                            (call.argument<Number>("x2") ?: 0.5).toDouble(),
+                            (call.argument<Number>("y2") ?: 0.5).toDouble()
+                        )
+                        "back" -> KairoRemoteInputBus.globalBack()
+                        "home" -> KairoRemoteInputBus.globalHome()
+                        "recents" -> KairoRemoteInputBus.globalRecents()
+                        "type" -> KairoRemoteInputBus.typeText(call.argument<String>("text") ?: "")
+                        else -> false
+                    }
+                    result.success(ok)
+                }
+                "startPhoneWebcam" -> {
+                    val facing = call.argument<String>("facing") ?: "back"
+                    result.success(startWebcamStream(facing))
+                }
+                "stopPhoneWebcam" -> {
+                    stopWebcamStream()
+                    result.success(true)
+                }
+                "hasSmsPermission" -> {
+                    result.success(hasSmsPerms())
+                }
+                "requestSmsPermission" -> {
+                    requestPermissions(
+                        arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS, Manifest.permission.READ_CONTACTS),
+                        reqSmsPerm
+                    )
+                    result.success(true)
+                }
+                "listSmsThreads" -> {
+                    val limit = (call.argument<Int>("limit") ?: 30).coerceIn(1, 50)
+                    Thread {
+                        val list = querySmsThreads(limit)
+                        mainHandler.post { result.success(list) }
+                    }.start()
+                }
+                "sendSms" -> {
+                    val addr = call.argument<String>("address") ?: ""
+                    val body = call.argument<String>("body") ?: ""
+                    result.success(sendSmsMessage(addr, body))
+                }
                 else -> result.notImplemented()
             }
         }
@@ -341,6 +413,7 @@ class MainActivity : FlutterActivity() {
         MintuNotificationBus.callListener = null
         stopAlarm()
         stopScreenMirrorInternal()
+        stopWebcamStream()
         super.onDestroy()
     }
 
@@ -953,5 +1026,154 @@ class MainActivity : FlutterActivity() {
                 mainHandler.post { methodChannel?.invokeMethod("onSharedPayload", payload) }
             }
         }.start()
+    }
+
+    private fun startWebcamStream(facing: String): Boolean {
+        stopWebcamStream()
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), reqPhotosPerm)
+            return false
+        }
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val wantFront = facing.equals("front", ignoreCase = true)
+            val targetFacing = if (wantFront) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+            val camId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } ?: cm.cameraIdList.firstOrNull() ?: return false
+
+            val thread = HandlerThread("KairoWebcamThread").apply { start() }
+            webcamThread = thread
+            val handler = Handler(thread.looper)
+
+            val reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
+            webcamReader = reader
+            reader.setOnImageAvailableListener({ rdr ->
+                val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    val now = System.currentTimeMillis()
+                    if (now - lastCamSentMs < 180L) return@setOnImageAvailableListener
+                    lastCamSentMs = now
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    mainHandler.post { methodChannel?.invokeMethod("onCamFrame", mapOf("jpg_b64" to b64)) }
+                } catch (_: Exception) {
+                } finally {
+                    img.close()
+                }
+            }, handler)
+
+            cm.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    webcamDevice = camera
+                    try {
+                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(reader.surface)
+                            set(CaptureRequest.JPEG_QUALITY, 60.toByte())
+                        }
+                        @Suppress("DEPRECATION")
+                        camera.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                webcamSession = session
+                                try {
+                                    session.setRepeatingRequest(req.build(), null, handler)
+                                } catch (_: Exception) {}
+                            }
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                stopWebcamStream()
+                            }
+                        }, handler)
+                    } catch (_: Exception) {
+                        stopWebcamStream()
+                    }
+                }
+                override fun onDisconnected(camera: CameraDevice) { stopWebcamStream() }
+                override fun onError(camera: CameraDevice, error: Int) { stopWebcamStream() }
+            }, handler)
+            true
+        } catch (_: Exception) {
+            stopWebcamStream()
+            false
+        }
+    }
+
+    private fun stopWebcamStream() {
+        try { webcamSession?.close() } catch (_: Exception) {}
+        webcamSession = null
+        try { webcamDevice?.close() } catch (_: Exception) {}
+        webcamDevice = null
+        try { webcamReader?.close() } catch (_: Exception) {}
+        webcamReader = null
+        try { webcamThread?.quitSafely() } catch (_: Exception) {}
+        webcamThread = null
+    }
+
+    private fun hasSmsPerms(): Boolean {
+        return checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun resolveContactName(address: String): String {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return address
+        return try {
+            val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
+            contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) ?: address else address
+            } ?: address
+        } catch (_: Exception) {
+            address
+        }
+    }
+
+    private fun querySmsThreads(limit: Int): List<Map<String, Any>> {
+        if (!hasSmsPerms()) return emptyList()
+        val rows = mutableListOf<Map<String, Any>>()
+        try {
+            val cursor = contentResolver.query(
+                Telephony.Sms.CONTENT_URI,
+                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.TYPE),
+                null,
+                null,
+                "${Telephony.Sms.DATE} DESC"
+            )
+            cursor?.use { c ->
+                val idxAddr = c.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
+                val idxBody = c.getColumnIndexOrThrow(Telephony.Sms.BODY)
+                val idxDate = c.getColumnIndexOrThrow(Telephony.Sms.DATE)
+                val idxType = c.getColumnIndexOrThrow(Telephony.Sms.TYPE)
+                while (c.moveToNext() && rows.size < limit) {
+                    val addr = c.getString(idxAddr) ?: continue
+                    val body = c.getString(idxBody) ?: ""
+                    val date = c.getLong(idxDate)
+                    val isIn = c.getInt(idxType) == Telephony.Sms.MESSAGE_TYPE_INBOX
+                    rows.add(mapOf(
+                        "address" to addr,
+                        "name" to resolveContactName(addr),
+                        "body" to body,
+                        "date_ts" to date,
+                        "is_incoming" to isIn
+                    ))
+                }
+            }
+        } catch (_: Exception) {}
+        return rows
+    }
+
+    private fun sendSmsMessage(address: String, body: String): Boolean {
+        if (!hasSmsPerms() || address.isBlank() || body.isBlank()) return false
+        return try {
+            val mgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(SmsManager::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault()
+            }
+            mgr.sendTextMessage(address, null, body, null, null)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 }

@@ -334,6 +334,12 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   bool _isAdminActive = false;
   bool _isNotifEnabled = false;
   bool _hasPhotosPerm = false;
+  bool _isRemoteControlActive = false;
+  bool _hasSmsPerm = false;
+
+  String _remotePcDeviceId = '';
+  bool _lanE2eActive = false;
+  final ValueNotifier<Uint8List?> _pcRemoteFrame = ValueNotifier<Uint8List?>(null);
 
   String _deviceModel = 'Android Phone';
   int _batteryPercent = 100;
@@ -488,6 +494,12 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       } else if (call.method == 'onSharedPayload') {
         final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
         await _handleSharedPayload(args);
+      } else if (call.method == 'onCamFrame' && _paired) {
+        final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+        final b64 = (args['jpg_b64'] as String?) ?? '';
+        if (b64.isNotEmpty) {
+          await _send('cam_frame', {'jpg_b64': b64});
+        }
       }
     });
   }
@@ -566,6 +578,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   Future<void> _refreshDeviceInfo() async {
     try {
       final res = await _nativeChannel.invokeMethod<Map<dynamic, dynamic>>('getDeviceInfo');
+      final remoteAct = await _nativeChannel.invokeMethod<bool>('isRemoteControlActive') ?? false;
+      final smsPerm = await _nativeChannel.invokeMethod<bool>('hasSmsPermission') ?? false;
       if (res != null && mounted) {
         setState(() {
           _deviceModel = (res['model'] as String?) ?? _deviceModel;
@@ -574,6 +588,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           _isAdminActive = (res['isAdminActive'] as bool?) ?? false;
           _isNotifEnabled = (res['isNotifListenerEnabled'] as bool?) ?? false;
           _hasPhotosPerm = (res['hasPhotosPermission'] as bool?) ?? false;
+          _isRemoteControlActive = remoteAct;
+          _hasSmsPerm = smsPerm;
         });
       }
     } catch (_) {}
@@ -772,7 +788,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     }
   }
 
-  Future<void> _uploadBytes(String fileName, Uint8List bytes) async {
+  Future<void> _uploadBytes(String fileName, Uint8List bytes, {bool isBackup = false}) async {
     if (_uploading) return;
     setState(() {
       _uploading = true;
@@ -804,6 +820,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         final req = await client.postUrl(Uri.parse('http://$host:$httpPort/upload'));
         req.headers.set('x-file-name', Uri.encodeComponent(fileName));
         req.headers.set('x-mintu-token', token);
+        if (isBackup) req.headers.set('x-kairo-backup', '1');
         req.headers.contentLength = bytes.length;
         const chunkSize = 64 * 1024;
         int sent = 0;
@@ -893,6 +910,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           _qrHandled = false;
           _transportMode = ok ? 'LAN' : '';
           _sessionToken = ok ? (payload['session_token'] as String?) : null;
+          _remotePcDeviceId = ok ? ((payload['device_id'] as String?) ?? '') : '';
+          _lanE2eActive = ok && payload['lan_e2e_preferred'] == true && _remotePcDeviceId.isNotEmpty;
           _hostName = (payload['host_name'] as String?) ?? _hostCtrl.text.trim();
           if ((payload['mac_address'] as String?)?.isNotEmpty == true) {
             _savedMacAddress = payload['mac_address'] as String;
@@ -993,8 +1012,9 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     } else if (type == 'photo_fetch_req') {
       final id = (payload['id'] as String?) ?? '';
       final name = (payload['name'] as String?) ?? 'photo.jpg';
+      final isBackup = payload['backup'] == true;
       final bytes = await _nativeChannel.invokeMethod<Uint8List>('readPhotoBytes', {'id': id});
-      if (bytes != null) unawaited(_uploadBytes(name, bytes));
+      if (bytes != null) unawaited(_uploadBytes(name, bytes, isBackup: isBackup));
     } else if (type == 'phone_ls_req') {
       final dir = (payload['dir'] as String?) ?? 'Download';
       unawaited(_pushPhoneFolderList(dir));
@@ -1108,6 +1128,30 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         await _nativeChannel.invokeMethod('dialNumber', {'number': val});
       }
       unawaited(_pushPhoneTelemetry());
+    } else if (type == 'pc_remote_frame') {
+      final b64 = (payload['jpg_b64'] as String?) ?? '';
+      if (b64.isNotEmpty) {
+        _pcRemoteFrame.value = base64Decode(b64);
+      }
+    } else if (type == 'phone_input') {
+      await _nativeChannel.invokeMethod('dispatchPhoneInput', payload);
+    } else if (type == 'phone_webcam_cmd') {
+      final act = (payload['action'] as String?) ?? 'start';
+      if (act == 'stop') {
+        await _nativeChannel.invokeMethod('stopPhoneWebcam');
+        await _send('cam_stopped', {});
+      } else {
+        await _nativeChannel.invokeMethod('startPhoneWebcam', {'facing': payload['facing'] ?? 'back'});
+      }
+    } else if (type == 'sms_threads_req') {
+      final lim = (payload['limit'] as num?)?.toInt() ?? 30;
+      final list = await _nativeChannel.invokeMethod<List<dynamic>>('listSmsThreads', {'limit': lim}) ?? [];
+      await _send('sms_threads', {'items': list});
+    } else if (type == 'sms_send') {
+      final addr = (payload['address'] as String?) ?? '';
+      final body = (payload['body'] as String?) ?? '';
+      final ok = await _nativeChannel.invokeMethod<bool>('sendSms', {'address': addr, 'body': body}) ?? false;
+      await _send('sms_send_ack', {'address': addr, 'ok': ok});
     } else if (type == 'find_ack' || type == 'security_ack') {
       _addActivity('PC Action: ${payload['action']}', 'Executed', snack: true);
     } else if (type == 'disconnected') {
@@ -1189,12 +1233,15 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     _heartbeatTimer?.cancel();
     _livePollTimer?.cancel();
     unawaited(_nativeChannel.invokeMethod('stopScreenMirror'));
+    unawaited(_nativeChannel.invokeMethod('stopPhoneWebcam'));
     unawaited(_nativeChannel.invokeMethod('setForegroundService', {'enabled': false}));
     if (!mounted) return;
     setState(() {
       _connecting = false;
       _paired = false;
       _mirroringScreen = false;
+      _lanE2eActive = false;
+      _remotePcDeviceId = '';
       _transportMode = '';
       _sessionToken = null;
       _qrHandled = false;
@@ -1229,7 +1276,18 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       socket.listen(
         (raw) async {
           try {
-            await _handleProtocolMessage(jsonDecode(raw as String) as Map<String, dynamic>);
+            var map = jsonDecode(raw as String) as Map<String, dynamic>;
+            if (map['type'] == 'lan_enc' && _sessionToken != null && _remotePcDeviceId.isNotEmpty) {
+              final plain = await _nativeChannel.invokeMethod<String>('aesGcmDecrypt', {
+                'keyHex': _sessionToken,
+                'aad': _remotePcDeviceId,
+                'iv': map['iv'] ?? '',
+                'ct': map['ct'] ?? '',
+              });
+              if (plain == null) return;
+              map = jsonDecode(plain) as Map<String, dynamic>;
+            }
+            await _handleProtocolMessage(map);
           } catch (_) {}
         },
         onDone: _handleSocketClosed,
@@ -1271,6 +1329,19 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         if (enc != null) ws.add(jsonEncode({'type': 'relay_enc', 'iv': enc['iv'], 'ct': enc['ct']}));
       } catch (_) {}
       return;
+    }
+    if (_lanE2eActive && type != 'pair_req' && _sessionToken != null && _remotePcDeviceId.isNotEmpty) {
+      try {
+        final enc = await _nativeChannel.invokeMethod<Map<dynamic, dynamic>>('aesGcmEncrypt', {
+          'keyHex': _sessionToken,
+          'aad': _remotePcDeviceId,
+          'plaintext': jsonEncode(msg),
+        });
+        if (enc != null) {
+          ws.add(jsonEncode({'type': 'lan_enc', 'iv': enc['iv'], 'ct': enc['ct']}));
+          return;
+        }
+      } catch (_) {}
     }
     ws.add(jsonEncode(msg));
   }
@@ -1988,6 +2059,23 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     );
   }
 
+  void _openFullScreenPcRemote() {
+    unawaited(_send('pc_remote_start', {}));
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => _FullScreenPcRemotePage(
+              palette: _p,
+              lang: widget.lang,
+              hostName: _hostName,
+              frameListenable: _pcRemoteFrame,
+              onSend: _send,
+            ),
+          ),
+        )
+        .then((_) => _send('pc_remote_stop', {}));
+  }
+
   void _openFullScreenTrackpad() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -2291,6 +2379,32 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           SizedBox(height: 18),
         ],
 
+        // ANYDESK-STYLE LIVE REMOTE DESKTOP (PHONE -> PC)
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Row(
+            children: [
+              Icon(Icons.desktop_mac_outlined, size: 20, color: kAccent),
+              SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Remote Desktop (AnyDesk)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+                    Text('Live interactive PC screen control', style: TextStyle(fontSize: 11.5, color: kSecondary)),
+                  ],
+                ),
+              ),
+              FilledButton(
+                onPressed: _openFullScreenPcRemote,
+                child: Text('Control PC'),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 12),
+
         // PHONE SCREEN MIRROR TO PC
         Container(
           padding: const EdgeInsets.all(14),
@@ -2536,6 +2650,26 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             await Future<void>.delayed(const Duration(seconds: 1));
             await _refreshDeviceInfo();
             if (_hasPhotosPerm) unawaited(_pushPhotosList(18));
+          },
+        ),
+        SizedBox(height: 8),
+        _settingsTile(
+          icon: Icons.touch_app_outlined,
+          title: 'Remote Control (PC → Phone)',
+          subtitle: 'Allow Kairo PC to tap & swipe your phone screen',
+          active: _isRemoteControlActive,
+          onTap: () => _nativeChannel.invokeMethod('openAccessibilitySettings'),
+        ),
+        SizedBox(height: 8),
+        _settingsTile(
+          icon: Icons.sms_outlined,
+          title: '2-Way SMS & Contacts',
+          subtitle: 'Read and send SMS messages from Kairo Desktop',
+          active: _hasSmsPerm,
+          onTap: () async {
+            await _nativeChannel.invokeMethod('requestSmsPermission');
+            await Future<void>.delayed(const Duration(seconds: 1));
+            await _refreshDeviceInfo();
           },
         ),
         SizedBox(height: 16),
@@ -2916,6 +3050,192 @@ class _FullScreenTrackpadPageState extends State<_FullScreenTrackpadPage> {
                         child: Text(_t('right_click')),
                       ),
                     ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FullScreenPcRemotePage extends StatefulWidget {
+  final MintuPalette palette;
+  final String lang;
+  final String hostName;
+  final ValueNotifier<Uint8List?> frameListenable;
+  final Future<void> Function(String type, Map<String, dynamic> payload) onSend;
+
+  const _FullScreenPcRemotePage({
+    required this.palette,
+    required this.lang,
+    required this.hostName,
+    required this.frameListenable,
+    required this.onSend,
+  });
+
+  @override
+  State<_FullScreenPcRemotePage> createState() => _FullScreenPcRemotePageState();
+}
+
+class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
+  bool _rightClickMode = false;
+  bool _showKbd = false;
+  final _kbdCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _kbdCtrl.dispose();
+    super.dispose();
+  }
+
+  String _t(String k) => trMobile(widget.lang, k);
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(
+          children: [
+            Container(
+              color: p.surface,
+              padding: const EdgeInsets.fromLTRB(6, 4, 10, 4),
+              child: Row(
+                children: [
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, color: p.text),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  Expanded(
+                    child: Text(
+                      '${widget.hostName} · AnyDesk Mode',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: p.text),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.keyboard_outlined, color: _showKbd ? p.accent : p.text),
+                    onPressed: () => setState(() => _showKbd = !_showKbd),
+                  ),
+                ],
+              ),
+            ),
+            if (_showKbd)
+              Container(
+                color: p.surface,
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _kbdCtrl,
+                        autofocus: true,
+                        onSubmitted: (v) {
+                          if (v.isNotEmpty) {
+                            widget.onSend('key_type', {'text': v});
+                            _kbdCtrl.clear();
+                          }
+                        },
+                        decoration: InputDecoration(
+                          hintText: _t('keyboard_hint'),
+                          isDense: true,
+                          filled: true,
+                          fillColor: p.bg,
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: p.line)),
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: 6),
+                    IconButton(
+                      icon: Icon(Icons.backspace_outlined, color: p.text),
+                      onPressed: () => widget.onSend('key_special', {'key': 'backspace'}),
+                    ),
+                    FilledButton(
+                      onPressed: () {
+                        if (_kbdCtrl.text.isNotEmpty) {
+                          widget.onSend('key_type', {'text': _kbdCtrl.text});
+                          _kbdCtrl.clear();
+                        }
+                      },
+                      child: Text(_t('send')),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: Center(
+                child: ValueListenableBuilder<Uint8List?>(
+                  valueListenable: widget.frameListenable,
+                  builder: (ctx, bytes, _) {
+                    if (bytes == null) {
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(color: p.accent),
+                          SizedBox(height: 12),
+                          Text('Connecting live PC stream...', style: TextStyle(color: Colors.white70, fontSize: 13)),
+                        ],
+                      );
+                    }
+                    return LayoutBuilder(
+                      builder: (c, box) {
+                        return GestureDetector(
+                          onTapUp: (d) {
+                            final nx = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
+                            final ny = (d.localPosition.dy / box.maxHeight).clamp(0.0, 1.0);
+                            widget.onSend('pc_remote_click_norm', {
+                              'x': nx,
+                              'y': ny,
+                              'button': _rightClickMode ? 'right' : 'left',
+                            });
+                          },
+                          onDoubleTapDown: (d) {
+                            final nx = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
+                            final ny = (d.localPosition.dy / box.maxHeight).clamp(0.0, 1.0);
+                            widget.onSend('pc_remote_click_norm', {'x': nx, 'y': ny, 'button': 'double'});
+                          },
+                          onLongPressStart: (d) {
+                            final nx = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
+                            final ny = (d.localPosition.dy / box.maxHeight).clamp(0.0, 1.0);
+                            widget.onSend('pc_remote_click_norm', {'x': nx, 'y': ny, 'button': 'right'});
+                          },
+                          child: Image.memory(bytes, gaplessPlayback: true, fit: BoxFit.contain),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ),
+            Container(
+              color: p.surface,
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => setState(() => _rightClickMode = !_rightClickMode),
+                      child: Text(_rightClickMode ? 'Mode: Right Click' : 'Mode: Left Click', style: TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                  SizedBox(width: 6),
+                  OutlinedButton(
+                    onPressed: () => widget.onSend('mouse_scroll', {'dy': 200}),
+                    child: Icon(Icons.keyboard_arrow_up_rounded, size: 18),
+                  ),
+                  SizedBox(width: 6),
+                  OutlinedButton(
+                    onPressed: () => widget.onSend('mouse_scroll', {'dy': -200}),
+                    child: Icon(Icons.keyboard_arrow_down_rounded, size: 18),
+                  ),
+                  SizedBox(width: 6),
+                  OutlinedButton(
+                    onPressed: () => widget.onSend('key_special', {'key': 'enter'}),
+                    child: Text('Enter', style: TextStyle(fontSize: 12)),
                   ),
                 ],
               ),

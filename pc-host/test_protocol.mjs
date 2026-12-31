@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createMintuConnectHost, decodeWsFrames, sanitizeFilename, extractOtpCode } from "./server.mjs";
+import { encryptEnvelope, decryptEnvelope } from "./e2e_crypto.mjs";
 import { renderDashboardHtml } from "./dashboard.mjs";
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from "./i18n.mjs";
 
@@ -133,12 +134,12 @@ test("Mintu Connect Host: security auth, rate limit, Find PC/Phone, bidirectiona
     const discovered = await new Promise((resolve, reject) => {
       const sock = dgram.createSocket("udp4");
       const timer = setTimeout(() => {
-        sock.close();
+        try { sock.close(); } catch {}
         reject(new Error("UDP timeout"));
       }, 2000);
-      sock.on("message", (msg) => {
+      sock.once("message", (msg) => {
         clearTimeout(timer);
-        sock.close();
+        try { sock.close(); } catch {}
         resolve(JSON.parse(msg.toString("utf8")));
       });
       sock.send(Buffer.from("MINTU_CONNECT_DISCOVER"), info.udpPort, "127.0.0.1");
@@ -475,4 +476,65 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
   assert.equal(getEl("pair-banner")._classes.has("hidden"), true);
   assert.equal(getEl("btn-send-clip").disabled, false);
   assert.equal(getEl("lang-popover")._classes.has("hidden"), false);
+});
+
+test("Protocol Rev 6: LAN AES-256-GCM encryption, AnyDesk Remote Desktop & Bidirectional Companion PWA", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-rev6-"));
+  const host = createMintuConnectHost({
+    wsPort: 0,
+    httpPort: 0,
+    udpPort: null,
+    pin: "314159",
+    dropDir: tmpDir,
+    configPath: null,
+    enableSystemBridge: false,
+  });
+  const info = await host.start();
+  try {
+    // 1. LAN AES-256-GCM encrypted WS frame + AnyDesk Remote Desktop
+    const client = await connectWs(info.wsPort);
+    client.sendJson({ v: 1, type: "pair_req", payload: { pin: "314159", device_name: "Pixel 9" } });
+    const ack = await client.nextJson();
+    assert.equal(ack.payload.ok, true);
+    assert.equal(ack.payload.lan_e2e_supported, true);
+    const token = ack.payload.session_token;
+    const pcDevId = ack.payload.device_id;
+    // Drain initial 3 requests
+    await client.nextJson();
+    await client.nextJson();
+    await client.nextJson();
+
+    // Send encrypted LAN frame (pc_remote_start)
+    const encReq = encryptEnvelope(token, pcDevId, { v: 1, type: "pc_remote_start", payload: {} });
+    client.sendJson({ type: "lan_enc", iv: encReq.iv, ct: encReq.ct });
+    const encResp = await client.nextJson();
+    assert.equal(encResp.type, "lan_enc");
+    const decResp = decryptEnvelope(token, pcDevId, encResp);
+    assert.equal(decResp.type, "pc_remote_ack");
+    assert.equal(decResp.payload.ok, true);
+    assert.equal(host.state.remoteControlBy, "Pixel 9");
+    client.close();
+
+    // 2. Bidirectional Companion PWA (iPhone/Mac)
+    const gCreate = await (await fetch(`http://127.0.0.1:${info.httpPort}/api/guest-session`, { method: "POST" })).json();
+    assert.equal(gCreate.ok, true);
+    const badPin = await fetch(`http://127.0.0.1:${info.httpPort}/guest/${gCreate.id}/state`, {
+      headers: { "x-guest-pin": "0000" },
+    });
+    assert.equal(badPin.status, 401);
+
+    const clipPost = await fetch(`http://127.0.0.1:${info.httpPort}/guest/${gCreate.id}/clipboard`, {
+      method: "POST",
+      headers: { "x-guest-pin": gCreate.pin, "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Hello from iPhone Safari" }),
+    });
+    assert.equal(clipPost.status, 200);
+    const gState = await (await fetch(`http://127.0.0.1:${info.httpPort}/guest/${gCreate.id}/state`, {
+      headers: { "x-guest-pin": gCreate.pin },
+    })).json();
+    assert.equal(gState.lastClipboard, "Hello from iPhone Safari");
+  } finally {
+    await host.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

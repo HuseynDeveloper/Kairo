@@ -7,6 +7,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
 import { renderDashboardHtml } from "./dashboard.mjs";
+import { renderCompanionPwaHtml } from "./companion_pwa.mjs";
 import { isSupportedLanguage } from "./i18n.mjs";
 import {
   generateRoomCredentials,
@@ -33,6 +34,10 @@ import {
   sendMouseMove,
   sendMouseClick,
   sendMouseScroll,
+  sendNormalizedMouseMove,
+  sendNormalizedMouseClick,
+  startScreenStream,
+  stopScreenStream,
   sendKeyboardText,
   sendSpecialKey,
   stopInputHelper,
@@ -49,8 +54,9 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const PROTOCOL_REV = 5;
+const PROTOCOL_REV = 6;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_STREAM_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024; // 8 GB streaming directly to disk!
 const MAX_CLOUD_FILE_BYTES = 1.4 * 1024 * 1024;
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_FAILED_PIN_ATTEMPTS = 5;
@@ -327,6 +333,12 @@ function loadOrCreateConfig(configPath, envRelayUrl) {
     lang: isSupportedLanguage(saved.lang) ? saved.lang : "en",
     sharedNotes: typeof saved.sharedNotes === "string" ? saved.sharedNotes.slice(0, 65536) : "",
     trustedDevices: Array.isArray(saved.trustedDevices) ? saved.trustedDevices.slice(0, 30) : [],
+    backedUpPhotoIds: Array.isArray(saved.backedUpPhotoIds) ? saved.backedUpPhotoIds.slice(-500) : [],
+    automations: {
+      batteryFullAlert: saved.automations?.batteryFullAlert !== false,
+      autoPhotoBackup: Boolean(saved.automations?.autoPhotoBackup),
+      lanEncryption: saved.automations?.lanEncryption !== false,
+    },
     customMacros:
       Array.isArray(saved.customMacros) && saved.customMacros.length > 0
         ? saved.customMacros.slice(0, 24)
@@ -423,8 +435,10 @@ export function createMintuConnectHost(options = {}) {
   let stopped = false;
 
   const dropDir = options.dropDir ?? path.join(os.homedir(), "Downloads", "Kairo");
+  const photoBackupDir = path.join(dropDir, "PhotoBackup");
   const sentDir = path.join(dropDir, ".sent");
   fs.mkdirSync(dropDir, { recursive: true });
+  fs.mkdirSync(photoBackupDir, { recursive: true });
   fs.mkdirSync(sentDir, { recursive: true });
 
   const deviceId = options.deviceId ?? cfg.deviceId;
@@ -449,7 +463,16 @@ export function createMintuConnectHost(options = {}) {
   let clipPollTimer = null;
   let lastPolledWinClip = "";
   let lowBatteryAlertSent = false;
+  let fullBatteryAlertSent = false;
   let latestMirrorJpeg = null;
+  let latestCamJpeg = null;
+  const mjpegClients = new Set();
+  const remoteViewers = new Set();
+
+  // Outgoing AnyDesk-style PC-to-PC controller session
+  let p2pWs = null;
+  let p2pMeta = null; // { host, wsPort, httpPort, token, hostName, connected }
+  let latestP2pJpeg = null;
 
   const state = {
     pairedDevices: new Map(), // deviceId -> { device_id, device_name, platform, transport, battery_percent, is_charging, pairedAt }
@@ -467,10 +490,42 @@ export function createMintuConnectHost(options = {}) {
     phoneTelemetry: null,
     screenMirrorActive: false,
     screenMirrorSeq: 0,
+    webcamActive: false,
+    webcamSeq: 0,
+    smsThreads: [],
+    remoteControlBy: "",
+    p2p: { connected: false, hostName: "", host: "", frameSeq: 0, discovered: [] },
     lastHeartbeat: null,
     lastMediaAction: null,
     isRingingPc: false,
   };
+
+  function updateIncomingRemoteStream() {
+    if (remoteViewers.size === 0) {
+      stopScreenStream();
+      state.remoteControlBy = "";
+      return;
+    }
+    const firstPeer = remoteViewers.values().next().value;
+    const auth = authenticatedSockets.get(firstPeer);
+    state.remoteControlBy = auth?.deviceName || "Remote Device";
+    if (enableSystemBridge) {
+      startScreenStream(
+        (jpgB64) => {
+          const ts = Date.now();
+          for (const p of Array.from(remoteViewers)) {
+            if (p !== cloudPeerId && p.destroyed) {
+              remoteViewers.delete(p);
+              continue;
+            }
+            sendToPeer(p, "pc_remote_frame", { jpg_b64: jpgB64, ts });
+          }
+          if (remoteViewers.size === 0) stopScreenStream();
+        },
+        { maxWidth: 1024, quality: 54, intervalMs: 180 }
+      );
+    }
+  }
 
   function upsertTrustedDevice(devId, devName, ipStr) {
     const now = Date.now();
@@ -585,7 +640,12 @@ export function createMintuConnectHost(options = {}) {
     const { lanIp, macAddress } = getLanNetworkInfo();
     const realWsPort = wsServer.address()?.port ?? wsPort;
     const realHttpPort = httpServer.address()?.port ?? httpPort;
-    const realUdpPort = udpSocket ? udpSocket.address().port : (udpPort ?? 48100);
+    let realUdpPort = udpPort ?? 48100;
+    if (udpSocket) {
+      try {
+        realUdpPort = udpSocket.address().port;
+      } catch {}
+    }
     const pairUri = `kairo://pair?id=${encodeURIComponent(deviceId)}&host=${encodeURIComponent(lanIp)}&port=${realWsPort}&http=${realHttpPort}&pin=${currentPin}`;
     return {
       deviceId,
@@ -661,6 +721,12 @@ export function createMintuConnectHost(options = {}) {
       phoneTelemetry: state.phoneTelemetry,
       screenMirrorActive: state.screenMirrorActive,
       screenMirrorSeq: state.screenMirrorSeq,
+      webcamActive: state.webcamActive,
+      webcamSeq: state.webcamSeq,
+      smsThreads: state.smsThreads.slice(0, 40),
+      remoteControlBy: state.remoteControlBy,
+      p2p: state.p2p,
+      automations: cfg.automations,
       sharedNotes: cfg.sharedNotes,
       customMacros: cfg.customMacros,
       trustedDevices: cfg.trustedDevices,
@@ -699,6 +765,14 @@ export function createMintuConnectHost(options = {}) {
       return;
     }
     if (!peer || peer.destroyed) return;
+    const auth = authenticatedSockets.get(peer);
+    if (auth?.lanEncrypted && auth.token && type !== "pair_ack") {
+      try {
+        const env = encryptEnvelope(auth.token, deviceId, obj);
+        peer.write(encodeWsTextFrame(JSON.stringify({ type: "lan_enc", iv: env.iv, ct: env.ct })));
+        return;
+      } catch {}
+    }
     peer.write(encodeWsTextFrame(JSON.stringify(obj)));
   }
 
@@ -734,6 +808,9 @@ export function createMintuConnectHost(options = {}) {
       state.phoneFiles = [];
       state.phoneFilesTotal = 0;
       lowBatteryAlertSent = false;
+      fullBatteryAlertSent = false;
+      remoteViewers.clear();
+      updateIncomingRemoteStream();
       if (rotatePin && !options.pin) {
         currentPin = generatePin(6);
       }
@@ -830,7 +907,10 @@ export function createMintuConnectHost(options = {}) {
       sendToPeer(peer, "pair_ack", {
         ok: true,
         session_token: token,
+        device_id: deviceId,
         host_name: hostName,
+        lan_e2e_supported: true,
+        lan_e2e_preferred: cfg.automations.lanEncryption,
         mac_address: netInfo.macAddress,
         pc_stats: getSystemStats(),
         shared_notes: cfg.sharedNotes,
@@ -902,6 +982,13 @@ export function createMintuConnectHost(options = {}) {
         if (enableSystemBridge) showWindowsToast("Kairo", "Low Phone Battery", `${devName} is at ${pct}%`);
       } else if (pct > 20 || charging) {
         lowBatteryAlertSent = false;
+      }
+      if (cfg.automations.batteryFullAlert && pct >= 100 && charging && !fullBatteryAlertSent) {
+        fullBatteryAlertSent = true;
+        addActivity("Automation", `${devName} fully charged (100%)`);
+        if (enableSystemBridge) showWindowsToast("Kairo", "Battery Full (100%)", `${devName} is ready to unplug`);
+      } else if (pct < 98 || !charging) {
+        fullBatteryAlertSent = false;
       }
       pushSse();
       return;
@@ -1050,6 +1137,20 @@ export function createMintuConnectHost(options = {}) {
         thumb_b64: typeof p.thumb_b64 === "string" && p.thumb_b64.length < 180000 ? p.thumb_b64 : "",
       }));
       state.phonePhotosTotal = Number(payload.total ?? state.phonePhotos.length);
+      // Local Automation: Auto Photo Backup over LAN
+      if (cfg.automations.autoPhotoBackup && transport === "LAN") {
+        const backed = new Set(cfg.backedUpPhotoIds);
+        const pending = state.phonePhotos.filter((p) => p.id && !backed.has(p.id)).slice(0, 5);
+        for (const p of pending) {
+          cfg.backedUpPhotoIds.push(p.id);
+          sendToPeer(peer, "photo_fetch_req", { id: p.id, name: p.name, backup: true });
+        }
+        if (pending.length > 0) {
+          if (cfg.backedUpPhotoIds.length > 500) cfg.backedUpPhotoIds = cfg.backedUpPhotoIds.slice(-500);
+          saveConfig();
+          addActivity("Auto Backup", `Backing up ${pending.length} new photo(s) from phone`);
+        }
+      }
       pushSse();
       return;
     }
@@ -1227,6 +1328,87 @@ export function createMintuConnectHost(options = {}) {
         media_vol: Number(payload.media_vol ?? 50),
         ts: Date.now(),
       };
+      pushSse();
+      return;
+    }
+
+    // AnyDesk-style Live Remote Desktop (Phone -> PC or PC -> PC)
+    if (type === "pc_remote_start") {
+      remoteViewers.add(peer);
+      updateIncomingRemoteStream();
+      if (enableSystemBridge) showWindowsToast("Kairo Remote Desktop", "Remote control active", `Controlled by ${auth.deviceName}`);
+      addActivity("Remote Desktop", `Live remote control started by ${auth.deviceName}`, "", { kind: "remote" });
+      sendToPeer(peer, "pc_remote_ack", { ok: true, host_name: hostName });
+      pushSse();
+      return;
+    }
+
+    if (type === "pc_remote_stop") {
+      remoteViewers.delete(peer);
+      updateIncomingRemoteStream();
+      pushSse();
+      return;
+    }
+
+    if (type === "pc_remote_move_norm") {
+      if (enableSystemBridge) sendNormalizedMouseMove(payload.x, payload.y);
+      return;
+    }
+
+    if (type === "pc_remote_click_norm") {
+      if (enableSystemBridge) sendNormalizedMouseClick(payload.x, payload.y, payload.button || "left");
+      return;
+    }
+
+    // Wireless Phone Webcam -> MJPEG stream
+    if (type === "cam_frame") {
+      const jpgB64 = typeof payload.jpg_b64 === "string" ? payload.jpg_b64 : "";
+      if (jpgB64 && jpgB64.length < 900000) {
+        const buf = Buffer.from(jpgB64, "base64");
+        latestCamJpeg = buf;
+        state.webcamActive = true;
+        state.webcamSeq += 1;
+        for (const res of Array.from(mjpegClients)) {
+          if (res.writableEnded) {
+            mjpegClients.delete(res);
+            continue;
+          }
+          try {
+            res.write(`--kairoframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${buf.length}\r\n\r\n`);
+            res.write(buf);
+            res.write("\r\n");
+          } catch {
+            mjpegClients.delete(res);
+          }
+        }
+        if (state.webcamSeq % 3 === 1) pushSse();
+      }
+      return;
+    }
+
+    if (type === "cam_stopped") {
+      state.webcamActive = false;
+      latestCamJpeg = null;
+      pushSse();
+      return;
+    }
+
+    // Opt-in 2-Way SMS Threads
+    if (type === "sms_threads") {
+      const items = Array.isArray(payload.items) ? payload.items.slice(0, 40) : [];
+      state.smsThreads = items.map((s) => ({
+        address: String(s.address || "").slice(0, 48),
+        name: String(s.name || s.address || "").slice(0, 64),
+        body: String(s.body || "").slice(0, 280),
+        date_ts: Number(s.date_ts || 0),
+        is_incoming: Boolean(s.is_incoming),
+      }));
+      pushSse();
+      return;
+    }
+
+    if (type === "sms_send_ack") {
+      addActivity("SMS", payload.ok ? `Sent SMS to ${payload.address || ""}` : "SMS failed");
       pushSse();
       return;
     }
@@ -1438,7 +1620,17 @@ export function createMintuConnectHost(options = {}) {
         }
         if (m.opcode === 0x01) {
           try {
-            handleMessage(socket, JSON.parse(m.data), "LAN");
+            let parsed = JSON.parse(m.data);
+            if (parsed?.type === "lan_enc" && typeof parsed.iv === "string" && typeof parsed.ct === "string") {
+              const auth = authenticatedSockets.get(socket);
+              if (auth?.token) {
+                parsed = decryptEnvelope(auth.token, deviceId, parsed);
+                auth.lanEncrypted = true;
+              } else {
+                continue;
+              }
+            }
+            handleMessage(socket, parsed, "LAN");
           } catch {}
         }
       }
@@ -1446,6 +1638,7 @@ export function createMintuConnectHost(options = {}) {
 
     const cleanupSocket = () => {
       clients.delete(socket);
+      if (remoteViewers.delete(socket)) updateIncomingRemoteStream();
       const auth = authenticatedSockets.get(socket);
       if (auth) {
         authenticatedSockets.delete(socket);
@@ -1460,6 +1653,42 @@ export function createMintuConnectHost(options = {}) {
     socket.on("close", cleanupSocket);
     socket.on("error", cleanupSocket);
   });
+
+  function streamBodyToFile(req, destPath, maxBytes) {
+    return new Promise((resolve, reject) => {
+      const ws = fs.createWriteStream(destPath);
+      let total = 0;
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        ws.destroy();
+        try { fs.unlinkSync(destPath); } catch {}
+        reject(err);
+      };
+      req.on("data", (chunk) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > maxBytes) {
+          fail(Object.assign(new Error("Payload Too Large"), { statusCode: 413 }));
+          return;
+        }
+        if (!ws.write(chunk)) {
+          req.pause();
+          ws.once("drain", () => req.resume());
+        }
+      });
+      req.on("end", () => {
+        if (settled) return;
+        ws.end(() => {
+          settled = true;
+          resolve(total);
+        });
+      });
+      req.on("error", fail);
+      ws.on("error", fail);
+    });
+  }
 
   function readBodyWithLimit(req, maxBytes) {
     return new Promise((resolve, reject) => {
@@ -1525,7 +1754,7 @@ export function createMintuConnectHost(options = {}) {
       return;
     }
 
-    // Sandboxed Temporary Guest Web Drop (accessible over LAN ONLY with secret 128-bit ID + 4-digit PIN)
+    // Bidirectional Browser Companion PWA (iPhone / Mac / Linux — 128-bit ID + 4-digit Guest PIN)
     if (urlPath.startsWith("/guest/")) {
       const activeGuest = getActiveGuest();
       const parts = urlPath.slice("/guest/".length).split("/");
@@ -1537,27 +1766,103 @@ export function createMintuConnectHost(options = {}) {
       }
       if (req.method === "GET" && parts.length === 1) {
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8" });
-        res.end(renderGuestDropPage({ hostName, guestId: activeGuest.id, expiresAt: activeGuest.expiresAt }));
+        res.end(renderCompanionPwaHtml({ hostName, guestId: activeGuest.id, expiresAt: activeGuest.expiresAt }));
+        return;
+      }
+      const fullUrl = new URL(req.url || "/", `http://127.0.0.1:${httpPort}`);
+      const pinHdr = String(req.headers["x-guest-pin"] || fullUrl.searchParams.get("pin") || "");
+      if (!timingSafeEqualStr(pinHdr, activeGuest.pin)) {
+        res.writeHead(401, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid Guest PIN" }));
+        return;
+      }
+      if (req.method === "GET" && parts[1] === "state") {
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({
+          ok: true,
+          hostName,
+          lastClipboard: state.lastClipboard,
+          sharedNotes: cfg.sharedNotes,
+          sentFiles: state.sentFilesList.slice(0, 12),
+        }));
+        return;
+      }
+      if (req.method === "GET" && parts[1] === "download" && parts[2]) {
+        const item = sentFiles.get(path.basename(parts[2]));
+        if (item && fs.existsSync(item.fullPath)) {
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": `attachment; filename="${item.name}"`,
+            "Content-Length": String(item.size),
+          });
+          fs.createReadStream(item.fullPath).pipe(res);
+          return;
+        }
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("Not found");
+        return;
+      }
+      if (req.method === "POST" && parts[1] === "clipboard") {
+        try {
+          const body = JSON.parse((await readBodyWithLimit(req, MAX_JSON_BYTES)).toString("utf8"));
+          const text = String(body.text || "").trim().slice(0, 65536);
+          if (text) {
+            pushClipboardHistory(text, "Web Companion");
+            if (enableSystemBridge) await writeSystemClipboard(text);
+            addActivity("Web Companion", "Clipboard received", text.slice(0, 80), { kind: "clipboard" });
+            pushSse();
+          }
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.writeHead(400, SECURITY_HEADERS);
+          res.end("Bad JSON");
+        }
+        return;
+      }
+      if (req.method === "POST" && parts[1] === "notes") {
+        try {
+          const body = JSON.parse((await readBodyWithLimit(req, MAX_JSON_BYTES)).toString("utf8"));
+          cfg.sharedNotes = String(body.text || "").slice(0, 65536);
+          saveConfig();
+          sendToActiveOrAll("notes_sync", { text: cfg.sharedNotes }, true);
+          pushSse();
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.writeHead(400, SECURITY_HEADERS);
+          res.end("Bad JSON");
+        }
+        return;
+      }
+      if (req.method === "POST" && parts[1] === "remote") {
+        try {
+          const body = JSON.parse((await readBodyWithLimit(req, 16384)).toString("utf8"));
+          if (enableSystemBridge) {
+            if (body.kind === "media") await triggerMediaAction(String(body.action || "play_pause"));
+            else if (body.kind === "click") sendMouseClick(String(body.button || "left"));
+            else if (body.kind === "move") sendMouseMove(body.dx, body.dy);
+          }
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.writeHead(400, SECURITY_HEADERS);
+          res.end("Bad JSON");
+        }
         return;
       }
       if (req.method === "POST" && parts[1] === "upload") {
-        const pinHdr = String(req.headers["x-guest-pin"] || "");
-        if (!timingSafeEqualStr(pinHdr, activeGuest.pin)) {
-          res.writeHead(401, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "Invalid Guest PIN" }));
-          return;
-        }
         try {
           const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `guest-${Date.now()}.bin`));
           const { safeName, fullPath } = resolveSafeChild(dropDir, rawName);
-          const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
-          fs.writeFileSync(fullPath, buf);
-          const rec = { name: safeName, size: buf.length, saved_path: fullPath, ts: Date.now() };
+          const size = await streamBodyToFile(req, fullPath, MAX_STREAM_UPLOAD_BYTES);
+          const rec = { name: safeName, size, saved_path: fullPath, ts: Date.now() };
           state.receivedFiles.unshift(rec);
-          addActivity("Guest Drop", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
+          addActivity("Web Companion", safeName, `${Math.max(1, Math.round(size / 1024))} KB`);
           pushSse();
           res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: true, name: safeName, size: buf.length }));
+          res.end(JSON.stringify({ ok: true, name: safeName, size }));
         } catch (err) {
           res.writeHead(err?.statusCode || 400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: err?.message || "Upload failed" }));
@@ -1569,17 +1874,18 @@ export function createMintuConnectHost(options = {}) {
     if (req.method === "POST" && urlPath === "/upload") {
       if (!requireRemoteToken(req, res)) return;
       try {
-        const rawName = String(req.headers["x-file-name"] || `drop-${Date.now()}.bin`);
-        const { safeName, fullPath } = resolveSafeChild(dropDir, rawName);
-        const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
-        fs.writeFileSync(fullPath, buf);
-        const rec = { name: safeName, size: buf.length, saved_path: fullPath, ts: Date.now() };
+        const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `drop-${Date.now()}.bin`));
+        const isBackup = String(req.headers["x-kairo-backup"] || "") === "1";
+        const targetDir = isBackup ? photoBackupDir : dropDir;
+        const { safeName, fullPath } = resolveSafeChild(targetDir, rawName);
+        const size = await streamBodyToFile(req, fullPath, MAX_STREAM_UPLOAD_BYTES);
+        const rec = { name: safeName, size, saved_path: fullPath, ts: Date.now() };
         state.receivedFiles.unshift(rec);
-        addActivity("Received", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
-        sendToActiveOrAll("file_received", { name: safeName, size: buf.length, ts: rec.ts }, true);
+        addActivity(isBackup ? "Photo Backup" : "Received", safeName, `${Math.max(1, Math.round(size / 1024))} KB`);
+        sendToActiveOrAll("file_received", { name: safeName, size, ts: rec.ts }, true);
         pushSse();
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, name: safeName, size: buf.length }));
+        res.end(JSON.stringify({ ok: true, name: safeName, size }));
       } catch (err) {
         const code = err?.statusCode || 400;
         res.writeHead(code, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
@@ -2312,6 +2618,307 @@ export function createMintuConnectHost(options = {}) {
       return;
     }
 
+    // Stop incoming remote control session immediately (safety kill switch)
+    if (req.method === "POST" && urlPath === "/api/stop-remote-control") {
+      remoteViewers.clear();
+      updateIncomingRemoteStream();
+      addActivity("Security", "Stopped incoming remote desktop session");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    // Interactive Phone Control (PC -> Phone AccessibilityService)
+    if (req.method === "POST" && urlPath === "/api/phone-input") {
+      try {
+        const body = await readJson();
+        sendToActiveOrAll("phone_input", body, false);
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    // Wireless Phone Webcam (OBS-ready MJPEG stream + Snapshot + Controls)
+    if (req.method === "GET" && urlPath === "/api/phone-cam.jpg") {
+      if (!latestCamJpeg) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("No webcam frame");
+        return;
+      }
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
+      res.end(latestCamJpeg);
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/api/phone-cam.mjpeg") {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": "multipart/x-mixed-replace; boundary=kairoframe",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+      });
+      mjpegClients.add(res);
+      if (latestCamJpeg) {
+        res.write(`--kairoframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${latestCamJpeg.length}\r\n\r\n`);
+        res.write(latestCamJpeg);
+        res.write("\r\n");
+      }
+      req.on("close", () => mjpegClients.delete(res));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/phone-webcam") {
+      try {
+        const body = await readJson();
+        const action = String(body.action || "start");
+        if (action === "stop") {
+          state.webcamActive = false;
+          latestCamJpeg = null;
+        }
+        sendToActiveOrAll("phone_webcam_cmd", { action, facing: String(body.facing || "back") }, false);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    // Opt-in 2-Way SMS
+    if (req.method === "POST" && urlPath === "/api/sms-refresh") {
+      sendToActiveOrAll("sms_threads_req", { limit: 30 }, false);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/sms-send") {
+      try {
+        const body = await readJson();
+        const address = String(body.address || "").trim().slice(0, 48);
+        const text = String(body.body || "").trim().slice(0, 1000);
+        if (address && text) {
+          sendToActiveOrAll("sms_send", { address, body: text }, false);
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    // Local Smart Automation Rules
+    if (req.method === "POST" && urlPath === "/api/automations") {
+      try {
+        const body = await readJson();
+        if (typeof body.batteryFullAlert === "boolean") cfg.automations.batteryFullAlert = body.batteryFullAlert;
+        if (typeof body.autoPhotoBackup === "boolean") cfg.automations.autoPhotoBackup = body.autoPhotoBackup;
+        if (typeof body.lanEncryption === "boolean") cfg.automations.lanEncryption = body.lanEncryption;
+        saveConfig();
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, automations: cfg.automations }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    // AnyDesk-Style PC-to-PC Remote Desktop Client Endpoints
+    if (req.method === "GET" && urlPath === "/api/p2p-frame.jpg") {
+      if (!latestP2pJpeg) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("No P2P frame");
+        return;
+      }
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
+      res.end(latestP2pJpeg);
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/p2p-discover") {
+      const found = [];
+      const seenIps = new Set();
+      const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
+      await new Promise((resolve) => {
+        sock.on("message", (buf, rinfo) => {
+          try {
+            const m = JSON.parse(buf.toString("utf8"));
+            if (m.type === "mintu_connect_announce" && m.device_id !== deviceId && !seenIps.has(rinfo.address)) {
+              seenIps.add(rinfo.address);
+              found.push({
+                host_name: String(m.host_name || rinfo.address),
+                lan_ip: rinfo.address,
+                ws_port: Number(m.ws_port || 48101),
+                http_port: Number(m.http_port || 48102),
+              });
+            }
+          } catch {}
+        });
+        sock.bind(0, () => {
+          try {
+            sock.setBroadcast(true);
+            sock.send(Buffer.from("KAIRO_DISCOVER"), 48100, "255.255.255.255");
+          } catch {}
+          setTimeout(() => {
+            try { sock.close(); } catch {}
+            resolve();
+          }, 900);
+        });
+      });
+      state.p2p.discovered = found;
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, hosts: found }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/p2p-connect") {
+      try {
+        const body = await readJson();
+        const remoteHost = String(body.host || "").trim();
+        const remoteWsPort = Number(body.wsPort || 48101);
+        const remoteHttpPort = Number(body.httpPort || 48102);
+        const pin = String(body.pin || "").trim();
+        if (!remoteHost || pin.length < 6) {
+          res.writeHead(400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Host IP and 6-digit PIN required" }));
+          return;
+        }
+        if (p2pWs) {
+          try { p2pWs.close(); } catch {}
+          p2pWs = null;
+        }
+        latestP2pJpeg = null;
+        const wsClient = new globalThis.WebSocket(`ws://${remoteHost}:${remoteWsPort}`);
+        p2pWs = wsClient;
+        p2pMeta = { host: remoteHost, wsPort: remoteWsPort, httpPort: remoteHttpPort, token: "", remoteDeviceId: "", hostName: remoteHost, connected: false };
+
+        wsClient.addEventListener("open", () => {
+          wsClient.send(JSON.stringify({
+            v: 1,
+            type: "pair_req",
+            payload: { device_id: `pc-${deviceId}`, device_name: hostName, platform: "windows-pc", pin },
+          }));
+        });
+        wsClient.addEventListener("message", (ev) => {
+          try {
+            let msg = JSON.parse(String(ev.data));
+            if (msg?.type === "lan_enc" && p2pMeta?.token && p2pMeta?.remoteDeviceId) {
+              msg = decryptEnvelope(p2pMeta.token, p2pMeta.remoteDeviceId, msg);
+            }
+            if (msg.type === "pair_ack" && msg.payload?.ok) {
+              p2pMeta.token = String(msg.payload.session_token || "");
+              p2pMeta.remoteDeviceId = String(msg.payload.device_id || "");
+              p2pMeta.hostName = String(msg.payload.host_name || remoteHost);
+              p2pMeta.connected = true;
+              state.p2p = { ...state.p2p, connected: true, hostName: p2pMeta.hostName, host: remoteHost };
+              const startObj = { v: 1, type: "pc_remote_start", payload: {} };
+              if (p2pMeta.token && p2pMeta.remoteDeviceId) {
+                const env = encryptEnvelope(p2pMeta.token, p2pMeta.remoteDeviceId, startObj);
+                wsClient.send(JSON.stringify({ type: "lan_enc", iv: env.iv, ct: env.ct }));
+              } else {
+                wsClient.send(JSON.stringify(startObj));
+              }
+              addActivity("Remote PC", `Connected to ${p2pMeta.hostName} (AES-256-GCM)`);
+              pushSse();
+            } else if (msg.type === "pc_remote_frame" && msg.payload?.jpg_b64) {
+              latestP2pJpeg = Buffer.from(msg.payload.jpg_b64, "base64");
+              state.p2p.frameSeq += 1;
+              pushSse();
+            }
+          } catch {}
+        });
+        const onP2pClose = () => {
+          if (p2pWs === wsClient) {
+            p2pWs = null;
+            p2pMeta = null;
+            latestP2pJpeg = null;
+            state.p2p = { ...state.p2p, connected: false, hostName: "", host: "", frameSeq: 0 };
+            pushSse();
+          }
+        };
+        wsClient.addEventListener("close", onP2pClose);
+        wsClient.addEventListener("error", onP2pClose);
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/p2p-disconnect") {
+      if (p2pWs) {
+        try { p2pWs.close(); } catch {}
+        p2pWs = null;
+      }
+      p2pMeta = null;
+      latestP2pJpeg = null;
+      state.p2p = { ...state.p2p, connected: false, hostName: "", host: "", frameSeq: 0 };
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/p2p-input") {
+      try {
+        const body = await readJson();
+        if (p2pWs && p2pWs.readyState === 1 && p2pMeta?.connected) {
+          const obj = { v: 1, type: String(body.type || ""), payload: body.payload || {} };
+          if (p2pMeta.token && p2pMeta.remoteDeviceId) {
+            const env = encryptEnvelope(p2pMeta.token, p2pMeta.remoteDeviceId, obj);
+            p2pWs.send(JSON.stringify({ type: "lan_enc", iv: env.iv, ct: env.ct }));
+          } else {
+            p2pWs.send(JSON.stringify(obj));
+          }
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/p2p-send-file") {
+      if (!p2pMeta?.connected || !p2pMeta.token) {
+        res.writeHead(400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "No Remote PC connected" }));
+        return;
+      }
+      try {
+        const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `pc-drop-${Date.now()}.bin`));
+        const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
+        const r = await fetch(`http://${p2pMeta.host}:${p2pMeta.httpPort}/upload`, {
+          method: "POST",
+          headers: { "x-file-name": encodeURIComponent(rawName), "x-mintu-token": p2pMeta.token },
+          body: buf,
+        });
+        addActivity("PC -> PC Drop", rawName, `Sent to ${p2pMeta.hostName}`);
+        pushSse();
+        res.writeHead(r.ok ? 200 : 502, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: r.ok }));
+      } catch (err) {
+        res.writeHead(500, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err?.message || "P2P file error" }));
+      }
+      return;
+    }
+
     res.writeHead(404, SECURITY_HEADERS);
     res.end("Not Found");
   });
@@ -2378,7 +2985,13 @@ export function createMintuConnectHost(options = {}) {
         if (clipPollTimer) clearInterval(clipPollTimer);
         stopCloudRelay();
         stopRingPc();
+        stopScreenStream();
         stopInputHelper();
+        if (p2pWs) {
+          try { p2pWs.close(); } catch {}
+          p2pWs = null;
+        }
+        for (const r of mjpegClients) r.end();
         for (const s of clients) s.destroy();
         for (const r of sseClients) r.end();
         const closeHttp = () =>
@@ -2387,8 +3000,10 @@ export function createMintuConnectHost(options = {}) {
             httpServer.close(resolve);
           });
         if (udpSocket) {
+          const u = udpSocket;
+          udpSocket = null;
           try {
-            udpSocket.close(closeHttp);
+            u.close(closeHttp);
           } catch {
             closeHttp();
           }
@@ -2404,7 +3019,7 @@ export { createMintuConnectHost as createKairoHost };
 if (process.argv[1] && import.meta.url === `file:///${process.argv[1].replace(/\\/g, "/")}`) {
   const host = createMintuConnectHost();
   host.start().then((info) => {
-    console.log("Kairo PC Host v1.1 (rev 4) is running!");
+    console.log("Kairo PC Host v2.0 (rev 6) is running!");
     console.log(`  Dashboard + QR: http://127.0.0.1:${info.httpPort}/`);
     console.log(`  LAN Address:    ${info.lanIp} (WS: ${info.wsPort}, Drop: ${info.httpPort}, UDP: ${info.udpPort})`);
     if (info.macAddress) console.log(`  MAC (WoL):      ${info.macAddress}`);

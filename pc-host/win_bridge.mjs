@@ -71,8 +71,44 @@ while ($true) {
       $pt = New-Object MintuInput+POINT
       [MintuInput]::GetCursorPos([ref]$pt) | Out-Null
       [MintuInput]::SetCursorPos($pt.X + $dx, $pt.Y + $dy) | Out-Null
+    } elseif ($cmd -eq 'ABS' -and $parts.Length -ge 3) {
+      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $nx = [Math]::Max(0, [Math]::Min(10000, [int]$parts[1])) / 10000.0
+      $ny = [Math]::Max(0, [Math]::Min(10000, [int]$parts[2])) / 10000.0
+      [MintuInput]::SetCursorPos([int]($b.X + $b.Width * $nx), [int]($b.Y + $b.Height * $ny)) | Out-Null
+    } elseif ($cmd -eq 'ABSLC' -and $parts.Length -ge 3) {
+      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $nx = [Math]::Max(0, [Math]::Min(10000, [int]$parts[1])) / 10000.0
+      $ny = [Math]::Max(0, [Math]::Min(10000, [int]$parts[2])) / 10000.0
+      [MintuInput]::SetCursorPos([int]($b.X + $b.Width * $nx), [int]($b.Y + $b.Height * $ny)) | Out-Null
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'ABSRC' -and $parts.Length -ge 3) {
+      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $nx = [Math]::Max(0, [Math]::Min(10000, [int]$parts[1])) / 10000.0
+      $ny = [Math]::Max(0, [Math]::Min(10000, [int]$parts[2])) / 10000.0
+      [MintuInput]::SetCursorPos([int]($b.X + $b.Width * $nx), [int]($b.Y + $b.Height * $ny)) | Out-Null
+      [MintuInput]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'ABSDC' -and $parts.Length -ge 3) {
+      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $nx = [Math]::Max(0, [Math]::Min(10000, [int]$parts[1])) / 10000.0
+      $ny = [Math]::Max(0, [Math]::Min(10000, [int]$parts[2])) / 10000.0
+      [MintuInput]::SetCursorPos([int]($b.X + $b.Width * $nx), [int]($b.Y + $b.Height * $ny)) | Out-Null
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 40
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     } elseif ($cmd -eq 'LC') {
       [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'MC') {
+      [MintuInput]::mouse_event(0x0020, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0040, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'MD') {
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'MU') {
       [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     } elseif ($cmd -eq 'DC') {
       [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
@@ -133,9 +169,105 @@ export function sendMouseClick(button = "left") {
   const helper = ensureInputHelper();
   if (!helper) return false;
   if (button === "right") helper.stdin.write("RC\n");
+  else if (button === "middle") helper.stdin.write("MC\n");
   else if (button === "double") helper.stdin.write("DC\n");
+  else if (button === "down") helper.stdin.write("MD\n");
+  else if (button === "up") helper.stdin.write("MU\n");
   else helper.stdin.write("LC\n");
   return true;
+}
+
+export function sendNormalizedMouseMove(xPct, yPct) {
+  const helper = ensureInputHelper();
+  if (!helper) return false;
+  const x = Math.max(0, Math.min(10000, Math.round((Number(xPct) || 0) * 10000)));
+  const y = Math.max(0, Math.min(10000, Math.round((Number(yPct) || 0) * 10000)));
+  helper.stdin.write(`ABS|${x}|${y}\n`);
+  return true;
+}
+
+export function sendNormalizedMouseClick(xPct, yPct, button = "left") {
+  const helper = ensureInputHelper();
+  if (!helper) return false;
+  const x = Math.max(0, Math.min(10000, Math.round((Number(xPct) || 0) * 10000)));
+  const y = Math.max(0, Math.min(10000, Math.round((Number(yPct) || 0) * 10000)));
+  const cmd = button === "right" ? "ABSRC" : button === "double" ? "ABSDC" : "ABSLC";
+  helper.stdin.write(`${cmd}|${x}|${y}\n`);
+  return true;
+}
+
+let screenStreamProc = null;
+
+/** Starts a single persistent .NET screen-capture loop emitting JPEG frames (~5 FPS) for AnyDesk-style Remote Desktop. */
+export function startScreenStream(onFrame, { maxWidth = 1024, quality = 55, intervalMs = 180 } = {}) {
+  stopScreenStream();
+  if (process.platform !== "win32") return false;
+  const w = Math.max(480, Math.min(1440, Math.round(maxWidth)));
+  const q = Math.max(30, Math.min(82, Math.round(quality)));
+  const delay = Math.max(120, Math.min(1000, Math.round(intervalMs)));
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+$ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]${q})
+while ($true) {
+  try {
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $g.Dispose()
+    $tw = [Math]::Min(${w}, $bounds.Width)
+    $th = [int]([Math]::Round($bounds.Height * ($tw / [double]$bounds.Width)))
+    $res = New-Object System.Drawing.Bitmap($tw, $th)
+    $g2 = [System.Drawing.Graphics]::FromImage($res)
+    $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+    $g2.DrawImage($bmp, 0, 0, $tw, $th)
+    $g2.Dispose(); $bmp.Dispose()
+    $ms = New-Object System.IO.MemoryStream
+    $res.Save($ms, $enc, $ep)
+    $res.Dispose()
+    $b64 = [Convert]::ToBase64String($ms.ToArray())
+    $ms.Dispose()
+    [Console]::Out.WriteLine($b64)
+    [Console]::Out.Flush()
+  } catch {}
+  Start-Sleep -Milliseconds ${delay}
+}
+`;
+  const encoded = Buffer.from(ps, "utf16le").toString("base64");
+  const child = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+    { stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
+  );
+  screenStreamProc = child;
+  let lineBuf = "";
+  child.stdout.on("data", (chunk) => {
+    lineBuf += chunk.toString("ascii");
+    let idx;
+    while ((idx = lineBuf.indexOf("\n")) !== -1) {
+      const line = lineBuf.slice(0, idx).trim();
+      lineBuf = lineBuf.slice(idx + 1);
+      if (line.length > 100 && typeof onFrame === "function") {
+        onFrame(line);
+      }
+    }
+  });
+  child.on("exit", () => {
+    if (screenStreamProc === child) screenStreamProc = null;
+  });
+  return true;
+}
+
+export function stopScreenStream() {
+  if (screenStreamProc && !screenStreamProc.killed) {
+    try {
+      screenStreamProc.kill();
+    } catch {}
+    screenStreamProc = null;
+  }
 }
 
 export function sendMouseScroll(deltaY) {

@@ -16,16 +16,16 @@
 
 ## Features
 
-1. **Instant Pairing & Trusted Devices**: QR code scan, 6-digit timing-safe PIN, automatic LAN discovery, multi-phone switching, and a Trusted Devices manager (rename or revoke phones anytime).
-2. **Universal Clipboard, Clipboard Images & Auto-OTP**: Bidirectional text & `Win+Shift+S` clipboard image sync, 10-item history, multi-language 2FA/OTP auto-copy, and 1-click **Show as QR** for any text, link, or note.
-3. **Android Share Sheet & Multi-File Drop**: Native **Share -> Kairo** from WhatsApp, Gallery, Chrome, or Files; multi-file batch transfers with live progress bar and `MB/s` speed; full-window drag-and-drop overlay; searchable & filterable transfer history (`All`, `Images`, `Docs`, `Archives`); Windows Explorer right-click **Send to Phone (Kairo)**; plus an app-free 5-minute **Guest Drop** link with 4-digit PIN for iPhone, Mac, or any browser.
-4. **Dedicated Touchpad Tab & Full-Screen Magic Trackpad**: Full-height trackpad tab plus 1-tap Full-Screen mode with adjustable cursor speed, 1-finger tap-to-click, 2-finger smooth scroll, Left/Middle/Right click bar, and floating Wireless Keyboard.
-5. **Now Playing (SMTC) & Full Audio Desk**: Live Windows media info (song title, artist, app, play/pause/prev/next), Master Windows Volume slider + Mute + quick presets (`20%`, `60%`, `100%`), and per-app Windows Volume Mixer (Core Audio).
-6. **Live Phone Screen Mirror & Peek PC Screen**: Stream your Android screen live into Kairo Desktop over local Wi-Fi (`MediaProjection`) with 1-click Snapshot save, or capture & send PC screenshots straight to your phone.
-7. **Live PC Hardware Monitor & Custom PC Macros**: Auto-refreshing CPU %, RAM GB, Disk C:, Battery, and Uptime on your phone, plus editable allowlisted 1-tap PC Macros (`Open VS Code`, `Open Terminal`, `Screenshot to Phone`, `Toggle PC Mute`, `Lock PC`, custom URLs).
-8. **Shared Notes, Continuity Camera, OCR & Phone Quick Controls**: Real-time synced Scratchpad between PC and Phone, Continuity Camera, on-device ML Kit OCR straight to PC clipboard, notification mirroring with Quick Reply, incoming call auto-pause, plus PC-side Phone Flashlight, Ringer Mode (`Normal / Vibrate / Silent`), Direct Dial, and Phone Storage/Wi-Fi telemetry.
-9. **25 Complete Languages, Global Hotkeys & Background Keep-Alive**: Full 25-language localization (including RTL for Arabic & Persian) across both PC and Android, Windows global hotkeys (`Ctrl+Alt+K` Show/Hide Kairo, `Ctrl+Alt+V` Send PC Clipboard to Phone), and Android Foreground Service keep-alive.
-10. **Zero-Knowledge Cloud Relay**: Optional away-from-home control over AES-256-GCM encrypted WebSocket relay (self-hostable Node.js or Cloudflare Workers Durable Objects).
+1. **AnyDesk-Style 3-Way Remote Desktop (`Phone → PC`, `PC → PC`, `PC → Phone`)**:
+   1. **Phone → PC**: Live interactive Windows desktop stream on your phone with exact tap-to-click, double-tap, right-click, scroll, and floating keyboard (works on Local Wi-Fi and Cloud E2E).
+   2. **PC → PC**: Discover nearby Kairo PCs on LAN or connect via IP + 6-digit PIN with full mouse/keyboard/scroll/file transfer and a visible 1-click safety kill-switch banner on the controlled PC.
+   3. **PC → Phone**: Wireless Android Screen Mirror (`MediaProjection`) with opt-in interactive Touch, Swipe, Back/Home/Recents, and Keyboard (`AccessibilityService`) — no USB or ADB required.
+2. **Local Wi-Fi AES-256-GCM + Zero-Knowledge Cloud Relay**: End-to-end AES-256-GCM encryption on BOTH Local Wi-Fi (`lan_enc`, safe even on public/cafe Wi-Fi) AND optional away-from-home Cloud Relay (Node.js or Cloudflare Workers Durable Objects).
+3. **Unlimited Multi-GB Streaming Transfers & Auto Photo Backup**: Streaming disk uploads up to 8 GB with minimal RAM, multi-file batch transfers with live progress & `MB/s`, full-window drag-drop overlay, searchable transfer history, Android Share Sheet (`Share -> Kairo`), Explorer right-click Send, and automatic LAN Photo Backup (`Downloads\Kairo\PhotoBackup`).
+4. **Bidirectional Browser Companion PWA (iPhone / iPad / Mac / Linux)**: Scan the temporary Guest QR in Safari or any browser for app-free bidirectional clipboard, file send & receive, Shared Notes, Media Remote, and Touchpad.
+5. **Wireless Phone Webcam (OBS & Browser Ready)**: Stream your Android front or rear camera wirelessly to Kairo Desktop and OBS (`http://127.0.0.1:48102/api/phone-cam.mjpeg`).
+6. **Dedicated Full-Screen Magic Trackpad & Now Playing Audio Desk**: Full-height Touchpad tab + Full-Screen mode (speed slider, 2-finger scroll, L/M/R click, keyboard), live Windows SMTC Now Playing, Master Volume + presets (`20% / 60% / 100%`), and per-app Windows Volume Mixer.
+7. **2-Way SMS, Notifications, Clipboard Images, OCR & Local Automations**: Opt-in 2-way SMS & Contacts on PC, Notification Quick Reply, `Win+Shift+S` clipboard image send, on-device ML Kit OCR, 1-click **Show as QR**, Custom PC Macros, Shared Notes, Phone Quick Controls (Flashlight / Ringer / Dial / Storage), Battery 100% Full Alert, Trusted Devices, Global Windows Hotkeys (`Ctrl+Alt+K`, `Ctrl+Alt+V`), Android Foreground Service, and **25 complete languages** (including RTL) with Light & matte Dark themes.
 
 ## Architecture
 

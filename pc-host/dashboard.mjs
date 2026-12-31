@@ -2035,9 +2035,7 @@ export function renderDashboardHtml({
               </div>
               <div class="macro-card">
                 <span style="font-size:12.5px;font-weight:500;">Language</span>
-                <select id="settings-lang-select" class="filter-input" style="flex:0 0 auto;width:140px;">
-                  ${SUPPORTED_LANGUAGES.map((l) => `<option value="${esc(l.code)}"${l.code === lang ? " selected" : ""}>${esc(l.name)}</option>`).join("")}
-                </select>
+                <button type="button" class="secondary-btn" id="btn-set-lang" style="height:30px;padding:0 10px;font-size:12px;">${esc(currentLangName)} &#9662;</button>
               </div>
               <label class="macro-card" style="cursor:pointer;">
                 <span style="font-size:12.5px;font-weight:500;">Start with Windows</span>
@@ -2047,6 +2045,9 @@ export function renderDashboardHtml({
                 <span style="font-size:12.5px;font-weight:500;">Explorer Right-Click Send</span>
                 <input type="checkbox" id="chk-sys-ctx" />
               </label>
+            </div>
+            <div id="settings-lang-grid" class="hidden" style="display:flex;gap:6px;flex-wrap:wrap;padding:12px;margin-top:-10px;margin-bottom:18px;border:1px solid var(--line);border-radius:8px;background:var(--sidebar);">
+              ${SUPPORTED_LANGUAGES.map((l) => `<button type="button" class="mini-pill${l.code === lang ? " on" : ""}" data-set-lang="${esc(l.code)}">${esc(l.name)}</button>`).join("")}
             </div>
 
             <div class="sub-header">
@@ -2321,7 +2322,8 @@ export function renderDashboardHtml({
     const btnCheckUpdate = document.getElementById("btn-check-update");
     const snippetsListEl = document.getElementById("snippets-list");
     const p2pShortcutsBar = document.getElementById("p2p-shortcuts");
-    const settingsLangSelect = document.getElementById("settings-lang-select");
+    const btnSetLang = document.getElementById("btn-set-lang");
+    const settingsLangGrid = document.getElementById("settings-lang-grid");
     const chkSysAutostart = document.getElementById("chk-sys-autostart");
     const chkSysCtx = document.getElementById("chk-sys-ctx");
     const chkSysOtp = document.getElementById("chk-sys-otp");
@@ -2534,7 +2536,13 @@ export function renderDashboardHtml({
       setIdTxt("btn-set-firewall", "allow_firewall");
       setIdTxt("btn-set-update", "check_updates");
       setIdTxt("lbl-set-focus", "focus_mode");
-      if (settingsLangSelect) settingsLangSelect.value = currentLang;
+      const activeLangMeta = LANG_LIST.find((l) => l.code === currentLang) || LANG_LIST[0];
+      if (btnSetLang) btnSetLang.textContent = activeLangMeta.name + " \u25BE";
+      if (settingsLangGrid) {
+        settingsLangGrid.querySelectorAll("[data-set-lang]").forEach((b) => {
+          b.classList.toggle("on", b.getAttribute("data-set-lang") === currentLang);
+        });
+      }
       btnRingPhone.querySelector("span").textContent = tr("ring_phone");
       btnLockPhone.querySelector("span").textContent = tr("lock_phone");
       btnTakePhoto.querySelector("span").textContent = tr("take_photo");
@@ -2901,7 +2909,16 @@ export function renderDashboardHtml({
         setUsbMeta.textContent = st.usbBridge.active ? "Active (" + st.usbBridge.deviceCount + " USB device)" : "Standby (connect USB cable)";
       }
       if (setUpdateMeta && st.updateInfo) {
-        setUpdateMeta.textContent = st.updateInfo.hasUpdate ? "New version v" + st.updateInfo.latest + " available!" : "Up to date (v" + st.updateInfo.current + ")";
+        if (st.updateInfo.hasUpdate) {
+          setUpdateMeta.textContent = "New version v" + st.updateInfo.latest + " available on GitHub!";
+          setUpdateMeta.style.color = "var(--accent)";
+        } else if (st.updateInfo.status === "offline") {
+          setUpdateMeta.textContent = "Offline or GitHub unreachable (Current: v" + st.updateInfo.current + ")";
+          setUpdateMeta.style.color = "var(--secondary)";
+        } else {
+          setUpdateMeta.textContent = "You are up to date (v" + st.updateInfo.current + ")";
+          setUpdateMeta.style.color = "var(--connected)";
+        }
       }
       if (mutedAppsListEl) {
         const muted = st.mutedNotificationApps || [];
@@ -3481,11 +3498,19 @@ export function renderDashboardHtml({
     const btnSetDark = document.getElementById("btn-set-dark");
     if (btnSetLight) btnSetLight.addEventListener("click", () => setThemeFromSettings("light"));
     if (btnSetDark) btnSetDark.addEventListener("click", () => setThemeFromSettings("dark"));
-    if (settingsLangSelect) {
-      settingsLangSelect.addEventListener("change", () => {
-        currentLang = settingsLangSelect.value;
-        applyTranslations();
-        fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lang: currentLang }) });
+    if (btnSetLang && settingsLangGrid) {
+      btnSetLang.addEventListener("click", (e) => {
+        e.stopPropagation();
+        settingsLangGrid.classList.toggle("hidden");
+      });
+      settingsLangGrid.querySelectorAll("[data-set-lang]").forEach((b) => {
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          currentLang = b.getAttribute("data-set-lang") || "en";
+          settingsLangGrid.classList.add("hidden");
+          applyTranslations();
+          fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lang: currentLang }) });
+        });
       });
     }
     if (chkSysAutostart) {
@@ -3535,9 +3560,51 @@ export function renderDashboardHtml({
     const btnSetFirewall = document.getElementById("btn-set-firewall");
     if (btnSetFirewall) btnSetFirewall.addEventListener("click", () => fetch("/api/allow-firewall", { method: "POST" }));
     const btnSetUsb = document.getElementById("btn-set-usb");
-    if (btnSetUsb) btnSetUsb.addEventListener("click", () => fetch("/api/usb-connect", { method: "POST" }));
+    if (btnSetUsb) {
+      btnSetUsb.addEventListener("click", async () => {
+        if (setUsbMeta) setUsbMeta.textContent = "Checking USB cable...";
+        const r = await fetch("/api/usb-connect", { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        if (setUsbMeta) {
+          setUsbMeta.textContent = d.ok
+            ? "Active (" + (d.deviceCount || 1) + " USB device)"
+            : (d.adbFound ? "No Android USB device detected" : "ADB not found (Wi-Fi mode active)");
+        }
+      });
+    }
     const btnSetUpdate = document.getElementById("btn-set-update");
-    if (btnSetUpdate) btnSetUpdate.addEventListener("click", () => fetch("/api/check-update"));
+    if (btnSetUpdate) {
+      btnSetUpdate.addEventListener("click", async () => {
+        const orig = btnSetUpdate.textContent;
+        btnSetUpdate.disabled = true;
+        btnSetUpdate.textContent = "Checking...";
+        if (setUpdateMeta) {
+          setUpdateMeta.textContent = "Checking GitHub Releases...";
+          setUpdateMeta.style.color = "var(--secondary)";
+        }
+        try {
+          const r = await fetch("/api/check-update");
+          const d = await r.json().catch(() => ({}));
+          if (setUpdateMeta) {
+            if (d.hasUpdate) {
+              setUpdateMeta.textContent = "New version v" + d.latest + " available on GitHub!";
+              setUpdateMeta.style.color = "var(--accent)";
+            } else if (d.status === "offline") {
+              setUpdateMeta.textContent = "Could not reach GitHub (offline). Current: v" + (d.current || "1.2.0");
+              setUpdateMeta.style.color = "var(--secondary)";
+            } else {
+              setUpdateMeta.textContent = "You are on the latest version (v" + (d.current || "1.2.0") + ")";
+              setUpdateMeta.style.color = "var(--connected)";
+            }
+          }
+        } catch {
+          if (setUpdateMeta) setUpdateMeta.textContent = "Update check failed. Check internet connection.";
+        } finally {
+          btnSetUpdate.disabled = false;
+          btnSetUpdate.textContent = orig;
+        }
+      });
+    }
 
     function fileMatchesFilter(name) {
       const q = (filesSearch.value || "").trim().toLowerCase();

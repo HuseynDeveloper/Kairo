@@ -3478,7 +3478,7 @@ export function createMintuConnectHost(options = {}) {
     if (req.method === "GET" && urlPath === "/api/check-update") {
       try {
         const ctrl = new AbortController();
-        const to = setTimeout(() => ctrl.abort(), 4500);
+        const to = setTimeout(() => ctrl.abort(), 5000);
         const r = await fetch("https://api.github.com/repos/HuseynDeveloper/Kairo/releases/latest", {
           headers: { "User-Agent": `Kairo/${PKG_VERSION}`, Accept: "application/vnd.github+json" },
           signal: ctrl.signal,
@@ -3492,6 +3492,7 @@ export function createMintuConnectHost(options = {}) {
             current: PKG_VERSION,
             latest: latestTag || PKG_VERSION,
             hasUpdate: Boolean(newer),
+            status: newer ? "update_available" : "up_to_date",
             url: String(data.html_url || "https://github.com/HuseynDeveloper/Kairo/releases"),
             checkedAt: Date.now(),
           };
@@ -3500,9 +3501,30 @@ export function createMintuConnectHost(options = {}) {
           res.end(JSON.stringify({ ok: true, ...state.updateInfo }));
           return;
         }
+        state.updateInfo = {
+          current: PKG_VERSION,
+          latest: PKG_VERSION,
+          hasUpdate: false,
+          status: r.status === 404 ? "up_to_date" : "offline",
+          url: "https://github.com/HuseynDeveloper/Kairo/releases",
+          checkedAt: Date.now(),
+        };
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ...state.updateInfo }));
+        return;
       } catch {}
+      state.updateInfo = {
+        current: PKG_VERSION,
+        latest: PKG_VERSION,
+        hasUpdate: false,
+        status: "offline",
+        url: "https://github.com/HuseynDeveloper/Kairo/releases",
+        checkedAt: Date.now(),
+      };
+      pushSse();
       res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, current: PKG_VERSION, latest: PKG_VERSION, hasUpdate: false }));
+      res.end(JSON.stringify({ ok: true, ...state.updateInfo }));
       return;
     }
 

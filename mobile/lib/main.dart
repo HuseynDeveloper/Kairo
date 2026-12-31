@@ -149,8 +149,44 @@ class _MintuConnectAppState extends State<MintuConnectApp> {
   bool _darkMode = false;
   String _lang = 'en';
 
-  void _setDarkMode(bool v) => setState(() => _darkMode = v);
-  void _setLang(String code) => setState(() => _lang = code);
+  @override
+  void initState() {
+    super.initState();
+    _loadAppPrefs();
+  }
+
+  Future<void> _loadAppPrefs() async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<String>('loadPrefs');
+      if (raw != null && raw.trim().isNotEmpty && mounted) {
+        final m = jsonDecode(raw) as Map<String, dynamic>;
+        setState(() {
+          if (m['dark'] is bool) _darkMode = m['dark'] as bool;
+          if (m['lang'] is String && (m['lang'] as String).isNotEmpty) {
+            _lang = m['lang'] as String;
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  void _saveAppPrefs() {
+    try {
+      _nativeChannel.invokeMethod('savePrefs', {
+        'json': jsonEncode({'dark': _darkMode, 'lang': _lang}),
+      });
+    } catch (_) {}
+  }
+
+  void _setDarkMode(bool v) {
+    setState(() => _darkMode = v);
+    _saveAppPrefs();
+  }
+
+  void _setLang(String code) {
+    setState(() => _lang = code);
+    _saveAppPrefs();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -243,17 +279,19 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   final _httpPortCtrl = TextEditingController(text: '48102');
   final _clipCtrl = TextEditingController();
   final _kbdCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
 
   MobileScannerController? _qrCtrl;
   bool _qrHandled = false;
   bool _torchOn = false;
 
   _PairView _pairView = _PairView.qr;
-  int _connectedTab = 0; // 0 Home, 1 Remote, 2 Screen & Tools, 3 Settings
+  int _connectedTab = 0; // 0 Home, 1 Touchpad, 2 Remote, 3 PC Tools, 4 Settings
   String _pinDigits = '';
 
   WebSocket? _ws;
   Timer? _heartbeatTimer;
+  Timer? _livePollTimer;
   String? _sessionToken;
   String _transportMode = ''; // 'LAN' | 'CLOUD'
 
@@ -263,6 +301,16 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   String _savedHostName = '';
   String _savedMacAddress = '';
   List<Map<String, dynamic>> _audioSessions = [];
+  List<Map<String, dynamic>> _macros = [];
+  Map<String, dynamic> _nowPlaying = const {'title': '', 'artist': '', 'app': '', 'playing': false};
+  double _masterVolume = 60;
+  bool _masterMuted = false;
+  double _touchpadSpeed = 2.0;
+  bool _mirroringScreen = false;
+  bool _bgServiceEnabled = true;
+  double _uploadProgress = 0.0;
+  String _uploadStatusText = '';
+  Map<String, dynamic>? _pendingShare;
 
   MintuPalette get _p => widget.palette;
   Color get kBg => _p.bg;
@@ -314,6 +362,53 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     _setupNativeBridge();
     _refreshDeviceInfo();
     _loadSavedPc();
+    _checkPendingShareIntent();
+  }
+
+  Future<void> _checkPendingShareIntent() async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<dynamic>('takePendingShare');
+      if (raw is Map) {
+        final payload = raw.cast<String, dynamic>();
+        if (_paired) {
+          await _handleSharedPayload(payload);
+        } else {
+          _pendingShare = payload;
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _handleSharedPayload(Map<String, dynamic> payload) async {
+    if (!_paired) {
+      _pendingShare = payload;
+      _addActivity('Share queued', 'Connect to PC to send automatically', snack: true);
+      return;
+    }
+    final kind = payload['type'] as String? ?? '';
+    if (kind == 'text') {
+      final text = (payload['text'] as String?)?.trim() ?? '';
+      if (text.isNotEmpty) {
+        if (text.startsWith('http://') || text.startsWith('https://')) {
+          await _send('open_url', {'url': text});
+          _addActivity('Shared link opened on PC', text, snack: true);
+        } else {
+          await _send('clipboard_sync', {'text': text, 'source_device': _deviceModel});
+          _addActivity('Shared text sent to PC', text, snack: true);
+        }
+      }
+    } else if (kind == 'files') {
+      final files = (payload['files'] as List?) ?? [];
+      for (final item in files) {
+        if (item is Map) {
+          final name = (item['name'] as String?) ?? 'shared.bin';
+          final bytes = item['bytes'] as Uint8List?;
+          if (bytes != null && bytes.isNotEmpty) {
+            await _uploadBytes(name, bytes);
+          }
+        }
+      }
+    }
   }
 
   @override
@@ -381,6 +476,18 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         } else {
           _addActivity('No text detected in photo', 'Try clearer lighting', snack: true, isError: true);
         }
+      } else if (call.method == 'onScreenFrame' && _paired) {
+        final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+        final b64 = (args['jpg_b64'] as String?) ?? '';
+        if (b64.isNotEmpty) {
+          await _send('screen_frame', {'jpg_b64': b64});
+        }
+      } else if (call.method == 'onScreenMirrorStopped') {
+        if (mounted) setState(() => _mirroringScreen = false);
+        if (_paired) await _send('screen_mirror_stopped', {});
+      } else if (call.method == 'onSharedPayload') {
+        final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+        await _handleSharedPayload(args);
       }
     });
   }
@@ -667,7 +774,11 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
 
   Future<void> _uploadBytes(String fileName, Uint8List bytes) async {
     if (_uploading) return;
-    setState(() => _uploading = true);
+    setState(() {
+      _uploading = true;
+      _uploadProgress = 0.0;
+      _uploadStatusText = fileName;
+    });
     try {
       if (_transportMode == 'CLOUD') {
         if (bytes.length > 1400 * 1024) {
@@ -688,13 +799,28 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       final token = _sessionToken;
       if (host.isEmpty || token == null) return;
       final client = HttpClient();
+      final started = DateTime.now();
       try {
         final req = await client.postUrl(Uri.parse('http://$host:$httpPort/upload'));
-        req.headers.set('x-file-name', fileName);
+        req.headers.set('x-file-name', Uri.encodeComponent(fileName));
         req.headers.set('x-mintu-token', token);
         req.headers.contentLength = bytes.length;
-        req.add(bytes);
-        final resp = await req.close().timeout(const Duration(seconds: 30));
+        const chunkSize = 64 * 1024;
+        int sent = 0;
+        while (sent < bytes.length) {
+          final end = (sent + chunkSize < bytes.length) ? sent + chunkSize : bytes.length;
+          req.add(bytes.sublist(sent, end));
+          sent = end;
+          final elapsedSec = DateTime.now().difference(started).inMilliseconds / 1000.0;
+          final mbps = elapsedSec > 0.02 ? (sent / (1024 * 1024) / elapsedSec) : 0.0;
+          if (mounted) {
+            setState(() {
+              _uploadProgress = sent / bytes.length;
+              _uploadStatusText = '$fileName · ${(100 * _uploadProgress).round()}% · ${mbps.toStringAsFixed(1)} MB/s';
+            });
+          }
+        }
+        final resp = await req.close().timeout(const Duration(seconds: 45));
         if (resp.statusCode == 200) {
           _addActivity('Sent $fileName', '${(bytes.length / 1024).ceil()} KB', snack: true);
         } else {
@@ -706,7 +832,13 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     } catch (e) {
       _addActivity('Upload error', '$e', snack: true, isError: true);
     } finally {
-      if (mounted) setState(() => _uploading = false);
+      if (mounted) {
+        setState(() {
+          _uploading = false;
+          _uploadProgress = 0.0;
+          _uploadStatusText = '';
+        });
+      }
     }
   }
 
@@ -714,13 +846,37 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     if (_uploading) return;
     final picked = await FilePicker.platform.pickFiles(
       type: photosOnly ? FileType.image : FileType.any,
+      allowMultiple: true,
       withData: false,
     );
-    final filePath = picked?.files.single.path;
-    final fileName = picked?.files.single.name;
-    if (filePath == null || fileName == null) return;
-    final bytes = await File(filePath).readAsBytes();
-    await _uploadBytes(fileName, bytes);
+    if (picked == null || picked.files.isEmpty) return;
+    for (final f in picked.files) {
+      final filePath = f.path;
+      if (filePath == null) continue;
+      final bytes = await File(filePath).readAsBytes();
+      await _uploadBytes(f.name, bytes);
+    }
+  }
+
+  Future<void> _pushPhoneTelemetry() async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<dynamic>('getPhoneTelemetry');
+      if (raw is Map) {
+        await _send('phone_telemetry', raw.cast<String, dynamic>());
+      }
+    } catch (_) {}
+  }
+
+  void _startLivePollers() {
+    _livePollTimer?.cancel();
+    _livePollTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+      if (!_paired) return;
+      if (_connectedTab == 2) {
+        unawaited(_send('media_info_req', {}));
+      } else if (_connectedTab == 3) {
+        unawaited(_send('pc_stats_req', {}));
+      }
+    });
   }
 
   Future<void> _handleProtocolMessage(Map<String, dynamic> map) async {
@@ -742,6 +898,15 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             _savedMacAddress = payload['mac_address'] as String;
           }
           _pcStats = (payload['pc_stats'] as Map?)?.cast<String, dynamic>();
+          if (payload['shared_notes'] is String) {
+            _notesCtrl.text = payload['shared_notes'] as String;
+          }
+          if (payload['macros'] is List) {
+            _macros = (payload['macros'] as List)
+                .whereType<Map>()
+                .map((m) => m.cast<String, dynamic>())
+                .toList();
+          }
           if (ok && cloud != null) {
             _cloudRelayUrl = (cloud['relay_url'] as String?) ?? _cloudRelayUrl;
             _cloudRoomId = (cloud['room_id'] as String?) ?? _cloudRoomId;
@@ -753,9 +918,25 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       if (ok) {
         unawaited(_persistSavedPc());
         _addActivity('Connected to $_hostName', 'Wi-Fi Direct session started');
+        if (_bgServiceEnabled) {
+          unawaited(_nativeChannel.invokeMethod('setForegroundService', {
+            'enabled': true,
+            'title': 'Kairo',
+            'text': 'Connected to $_hostName',
+          }));
+        }
         await _sendHeartbeat();
+        unawaited(_pushPhoneTelemetry());
+        unawaited(_send('media_info_req', {}));
+        unawaited(_send('pc_stats_req', {}));
         _heartbeatTimer?.cancel();
         _heartbeatTimer = Timer.periodic(const Duration(seconds: 20), (_) => _sendHeartbeat());
+        _startLivePollers();
+        if (_pendingShare != null) {
+          final queued = _pendingShare!;
+          _pendingShare = null;
+          unawaited(_handleSharedPayload(queued));
+        }
       } else {
         _addActivity('Pairing failed', '${payload['error']}', snack: true, isError: true);
       }
@@ -860,6 +1041,73 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
               .toList();
         });
       }
+    } else if (type == 'media_info') {
+      if (mounted) {
+        setState(() {
+          _nowPlaying = {
+            'title': (payload['title'] as String?) ?? '',
+            'artist': (payload['artist'] as String?) ?? '',
+            'app': (payload['app'] as String?) ?? '',
+            'playing': payload['playing'] == true,
+          };
+          if (payload['master_volume'] is num) {
+            _masterVolume = (payload['master_volume'] as num).toDouble().clamp(0, 100);
+          }
+          if (payload['master_muted'] is bool) {
+            _masterMuted = payload['master_muted'] as bool;
+          }
+        });
+      }
+    } else if (type == 'master_audio_ack') {
+      if (mounted) {
+        setState(() {
+          if (payload['volume'] is num) {
+            _masterVolume = (payload['volume'] as num).toDouble().clamp(0, 100);
+          }
+          if (payload['muted'] is bool) {
+            _masterMuted = payload['muted'] as bool;
+          }
+        });
+      }
+    } else if (type == 'notes_sync') {
+      final txt = (payload['text'] as String?) ?? '';
+      if (mounted) {
+        setState(() => _notesCtrl.text = txt);
+      }
+    } else if (type == 'macros_list') {
+      final raw = (payload['items'] as List?) ?? [];
+      if (mounted) {
+        setState(() {
+          _macros = raw.whereType<Map>().map((m) => m.cast<String, dynamic>()).toList();
+        });
+      }
+    } else if (type == 'macro_ack') {
+      final label = (payload['label'] as String?) ?? 'Macro';
+      _addActivity('Macro executed', label, snack: true);
+    } else if (type == 'screen_mirror_cmd') {
+      final act = (payload['action'] as String?) ?? 'start';
+      if (act == 'stop') {
+        await _nativeChannel.invokeMethod('stopScreenMirror');
+        if (mounted) setState(() => _mirroringScreen = false);
+      } else {
+        final ok = await _nativeChannel.invokeMethod<bool>('startScreenMirror') ?? false;
+        if (mounted && ok) setState(() => _mirroringScreen = true);
+      }
+    } else if (type == 'phone_telemetry_req') {
+      unawaited(_pushPhoneTelemetry());
+    } else if (type == 'phone_control') {
+      final act = (payload['action'] as String?) ?? '';
+      final val = (payload['value'] as String?) ?? '';
+      if (act == 'torch_toggle') {
+        await _nativeChannel.invokeMethod('toggleTorch');
+      } else if (act == 'ringer_mode') {
+        await _nativeChannel.invokeMethod('setRingerMode', {'mode': val});
+      } else if (act == 'volume_set') {
+        await _nativeChannel.invokeMethod('setMediaVolume', {'volume': int.tryParse(val) ?? 50});
+      } else if (act == 'dial') {
+        await _nativeChannel.invokeMethod('dialNumber', {'number': val});
+      }
+      unawaited(_pushPhoneTelemetry());
     } else if (type == 'find_ack' || type == 'security_ack') {
       _addActivity('PC Action: ${payload['action']}', 'Executed', snack: true);
     } else if (type == 'disconnected') {
@@ -939,10 +1187,14 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
 
   void _handleSocketClosed() {
     _heartbeatTimer?.cancel();
+    _livePollTimer?.cancel();
+    unawaited(_nativeChannel.invokeMethod('stopScreenMirror'));
+    unawaited(_nativeChannel.invokeMethod('setForegroundService', {'enabled': false}));
     if (!mounted) return;
     setState(() {
       _connecting = false;
       _paired = false;
+      _mirroringScreen = false;
       _transportMode = '';
       _sessionToken = null;
       _qrHandled = false;
@@ -951,6 +1203,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
 
   Future<void> _disconnect() async {
     _heartbeatTimer?.cancel();
+    _livePollTimer?.cancel();
     await _ws?.close();
     _ws = null;
     _handleSocketClosed();
@@ -1208,11 +1461,11 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 ),
               ),
               SizedBox(height: 16),
-              _stepRow('01', 'Open Kairo on your PC'),
+              _stepRow('01', _t('step_01')),
               SizedBox(height: 6),
-              _stepRow('02', 'Connect both devices to the same Wi-Fi'),
+              _stepRow('02', _t('step_02')),
               SizedBox(height: 6),
-              _stepRow('03', 'Point the camera at the QR code'),
+              _stepRow('03', _t('step_03')),
               SizedBox(height: 16),
               SizedBox(
                 width: double.infinity,
@@ -1257,7 +1510,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                       TextButton.icon(
                         onPressed: _scanningLan ? null : _scanLanForPcs,
                         icon: Icon(Icons.wifi_find_rounded, size: 16),
-                        label: Text(_scanningLan ? 'Scanning...' : 'Find PC'),
+                        label: Text(_scanningLan ? _t('scanning') : _t('find_pc')),
                       ),
                     ],
                   ),
@@ -1457,7 +1710,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                             ),
                             SizedBox(width: 6),
                             Text(
-                              'Connected · $modeText',
+                              '${_t('connected')} · $modeText',
                               style: TextStyle(fontSize: 12.5, color: kSecondary),
                             ),
                           ],
@@ -1467,7 +1720,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                   ),
                   TextButton(
                     onPressed: _disconnect,
-                    child: Text('Disconnect', style: TextStyle(color: kAccent, fontWeight: FontWeight.w500)),
+                    child: Text(_t('disconnect'), style: TextStyle(color: kAccent, fontWeight: FontWeight.w500)),
                   ),
                 ],
               ),
@@ -1501,6 +1754,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 index: _connectedTab,
                 children: [
                   _buildHomeTab(),
+                  _buildTouchpadTab(),
                   _buildRemoteTab(),
                   _buildScreenAndToolsTab(),
                   _buildSettingsTab(),
@@ -1517,12 +1771,22 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           backgroundColor: kSurface,
           indicatorColor: kAccentSoft,
           selectedIndex: _connectedTab,
-          onDestinationSelected: (i) => setState(() => _connectedTab = i),
+          onDestinationSelected: (i) {
+            setState(() => _connectedTab = i);
+            if (i == 2) {
+              unawaited(_send('media_info_req', {}));
+              unawaited(_send('audio_sessions_req', {}));
+            } else if (i == 3) {
+              unawaited(_send('pc_stats_req', {}));
+              unawaited(_send('macros_req', {}));
+            }
+          },
           destinations: [
-            NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded, color: kAccent), label: 'Home'),
-            NavigationDestination(icon: Icon(Icons.touch_app_outlined), selectedIcon: Icon(Icons.touch_app_rounded, color: kAccent), label: 'Remote'),
-            NavigationDestination(icon: Icon(Icons.desktop_windows_outlined), selectedIcon: Icon(Icons.desktop_windows_rounded, color: kAccent), label: 'PC Tools'),
-            NavigationDestination(icon: Icon(Icons.tune_outlined), selectedIcon: Icon(Icons.tune_rounded, color: kAccent), label: 'Settings'),
+            NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded, color: kAccent), label: _t('tab_home')),
+            NavigationDestination(icon: Icon(Icons.mouse_outlined), selectedIcon: Icon(Icons.mouse_rounded, color: kAccent), label: _t('tab_touchpad')),
+            NavigationDestination(icon: Icon(Icons.tune_rounded), selectedIcon: Icon(Icons.tune_rounded, color: kAccent), label: _t('tab_remote')),
+            NavigationDestination(icon: Icon(Icons.desktop_windows_outlined), selectedIcon: Icon(Icons.desktop_windows_rounded, color: kAccent), label: _t('tab_tools')),
+            NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings_rounded, color: kAccent), label: _t('tab_settings')),
           ],
         ),
       ),
@@ -1535,7 +1799,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        Text('Send to PC', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+        Text(_t('send_to_pc'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
         SizedBox(height: 8),
         Container(
           padding: const EdgeInsets.fromLTRB(12, 4, 5, 4),
@@ -1553,7 +1817,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                   onSubmitted: (_) => _sendTextOrUrl(),
                   decoration: InputDecoration(
                     border: InputBorder.none,
-                    hintText: 'Type a message or paste a link...',
+                    hintText: _t('send_hint'),
                     hintStyle: TextStyle(color: kSecondary, fontSize: 14),
                   ),
                 ),
@@ -1566,7 +1830,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
               FilledButton(
                 onPressed: _sendTextOrUrl,
                 style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10)),
-                child: Text('Send'),
+                child: Text(_t('send')),
               ),
             ],
           ),
@@ -1591,17 +1855,56 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             ),
           ],
         ),
+        if (_uploading) ...[
+          SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: _uploadProgress > 0 ? _uploadProgress : null,
+              color: kAccent,
+              backgroundColor: kLine,
+              minHeight: 5,
+            ),
+          ),
+          SizedBox(height: 4),
+          Text(_uploadStatusText, style: TextStyle(fontSize: 12, color: kSecondary), overflow: TextOverflow.ellipsis),
+        ],
         SizedBox(height: 10),
         _surfaceActionCard(
           icon: Icons.document_scanner_outlined,
           title: _t('scan_ocr'),
           onTap: () => _nativeChannel.invokeMethod('scanTextOcrForPc'),
         ),
-        SizedBox(height: 22),
-        Text('Recent activity', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+        SizedBox(height: 18),
+        Row(
+          children: [
+            Expanded(child: Text(_t('shared_notes'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            TextButton(
+              onPressed: () {
+                _send('notes_sync', {'text': _notesCtrl.text});
+                _addActivity(_t('shared_notes'), _t('save_notes'), snack: true);
+              },
+              child: Text(_t('save_notes')),
+            ),
+          ],
+        ),
+        TextField(
+          controller: _notesCtrl,
+          maxLines: 3,
+          decoration: InputDecoration(
+            hintText: _t('notes_hint'),
+            hintStyle: TextStyle(color: kSecondary, fontSize: 13),
+            filled: true,
+            fillColor: kSurface,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: kLine)),
+            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: kLine)),
+          ),
+        ),
+        SizedBox(height: 20),
+        Text(_t('recent_activity'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
         SizedBox(height: 8),
         if (_activities.isEmpty)
-          Text('No recent activity yet.', style: TextStyle(fontSize: 13, color: kSecondary))
+          Text(_t('no_activity'), style: TextStyle(fontSize: 13, color: kSecondary))
         else
           for (final a in _activities.take(15))
             Container(
@@ -1631,49 +1934,180 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     );
   }
 
+  // DEDICATED FULL-HEIGHT TOUCHPAD TAB + 1-TAP FULL-SCREEN TRACKPAD MODE
+  Widget _buildTouchpadTab() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Text(_t('touchpad'), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kText)),
+              const Spacer(),
+              Text('${_t('sensitivity')} ${_touchpadSpeed.toStringAsFixed(1)}x', style: TextStyle(fontSize: 12, color: kSecondary)),
+              SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: _openFullScreenTrackpad,
+                style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
+                icon: Icon(Icons.fullscreen_rounded, size: 17),
+                label: Text(_t('fullscreen_pad'), style: TextStyle(fontSize: 12.5)),
+              ),
+            ],
+          ),
+          Slider(
+            value: _touchpadSpeed,
+            min: 0.8,
+            max: 3.5,
+            activeColor: kAccent,
+            onChanged: (v) => setState(() => _touchpadSpeed = v),
+          ),
+          Expanded(
+            child: _KairoTrackpadSurface(
+              bgColor: kSurface,
+              borderColor: kLine,
+              textColor: kSecondary,
+              hint: _t('touchpad_hint'),
+              sensitivity: _touchpadSpeed,
+              onMove: (dx, dy) => _send('mouse_move', {'dx': dx, 'dy': dy}),
+              onScroll: (dy) => _send('mouse_scroll', {'dy': dy}),
+              onClick: (btn) => _send('mouse_click', {'button': btn}),
+            ),
+          ),
+          SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(child: OutlinedButton(onPressed: () => _send('mouse_click', {'button': 'left'}), child: Text(_t('left_click')))),
+              SizedBox(width: 8),
+              Expanded(child: OutlinedButton(onPressed: () => _send('mouse_click', {'button': 'middle'}), child: Text(_t('middle_click')))),
+              SizedBox(width: 8),
+              Expanded(child: OutlinedButton(onPressed: () => _send('mouse_click', {'button': 'right'}), child: Text(_t('right_click')))),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openFullScreenTrackpad() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _FullScreenTrackpadPage(
+          palette: _p,
+          lang: widget.lang,
+          initialSpeed: _touchpadSpeed,
+          onSpeedChanged: (v) => setState(() => _touchpadSpeed = v),
+          onSend: _send,
+        ),
+      ),
+    );
+  }
+
   Widget _buildRemoteTab() {
+    final npTitle = (_nowPlaying['title'] as String?) ?? '';
+    final npArtist = (_nowPlaying['artist'] as String?) ?? '';
+    final npApp = (_nowPlaying['app'] as String?) ?? '';
+    final npPlaying = _nowPlaying['playing'] == true;
+
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        Text('Virtual Touchpad', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
-        SizedBox(height: 8),
-        GestureDetector(
-          onPanUpdate: (d) => _send('mouse_move', {'dx': (d.delta.dx * 1.9).round(), 'dy': (d.delta.dy * 1.9).round()}),
-          onTap: () => _send('mouse_click', {'button': 'left'}),
-          onDoubleTap: () => _send('mouse_click', {'button': 'double'}),
-          child: Container(
-            height: 170,
-            decoration: BoxDecoration(
-              color: kSurface,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: kLine),
-            ),
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.touch_app_outlined, color: kSecondary, size: 28),
-                  SizedBox(height: 6),
-                  Text('Drag to move cursor · Tap to click', style: TextStyle(fontSize: 12.5, color: kSecondary)),
-                ],
-              ),
-            ),
-          ),
-        ),
-        SizedBox(height: 8),
+        // NOW PLAYING (SMTC)
         Row(
           children: [
-            Expanded(child: OutlinedButton(onPressed: () => _send('mouse_click', {'button': 'left'}), child: Text('Left'))),
-            SizedBox(width: 8),
-            Expanded(child: OutlinedButton(onPressed: () => _send('mouse_click', {'button': 'right'}), child: Text('Right'))),
-            SizedBox(width: 8),
-            OutlinedButton(onPressed: () => _send('mouse_scroll', {'dy': 180}), child: Icon(Icons.keyboard_arrow_up_rounded, size: 18)),
-            SizedBox(width: 6),
-            OutlinedButton(onPressed: () => _send('mouse_scroll', {'dy': -180}), child: Icon(Icons.keyboard_arrow_down_rounded, size: 18)),
+            Expanded(child: Text(_t('now_playing'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            TextButton(onPressed: () => _send('media_info_req', {}), child: Text('Refresh')),
+          ],
+        ),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                npTitle.isNotEmpty ? npTitle : _t('nothing_playing'),
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kText),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              if (npArtist.isNotEmpty || npApp.isNotEmpty) ...[
+                SizedBox(height: 2),
+                Text(
+                  [if (npArtist.isNotEmpty) npArtist, if (npApp.isNotEmpty) npApp].join(' · '),
+                  style: TextStyle(fontSize: 12, color: kSecondary),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+              SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'previous'}), child: Icon(Icons.skip_previous_rounded, size: 20))),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: () {
+                        _send('media_control', {'action': 'play_pause'});
+                        Future<void>.delayed(const Duration(milliseconds: 400), () => _send('media_info_req', {}));
+                      },
+                      child: Icon(npPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 22),
+                    ),
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'next'}), child: Icon(Icons.skip_next_rounded, size: 20))),
+                ],
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 18),
+
+        // MASTER VOLUME + QUICK PRESETS
+        Row(
+          children: [
+            Expanded(child: Text(_t('master_vol'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            Text('${_masterVolume.round()}%', style: TextStyle(fontSize: 12.5, color: kSecondary)),
+            IconButton(
+              icon: Icon(_masterMuted ? Icons.volume_off_outlined : Icons.volume_up_outlined, size: 19, color: kAccent),
+              onPressed: () {
+                final next = !_masterMuted;
+                setState(() => _masterMuted = next);
+                _send('master_audio_set', {'muted': next});
+              },
+            ),
+          ],
+        ),
+        Slider(
+          value: _masterVolume.clamp(0, 100),
+          min: 0,
+          max: 100,
+          activeColor: kAccent,
+          onChanged: (v) => setState(() => _masterVolume = v),
+          onChangeEnd: (v) => _send('master_audio_set', {'volume': v.round(), 'muted': false}),
+        ),
+        Row(
+          children: [
+            for (final preset in [20, 60, 100]) ...[
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: () {
+                    setState(() {
+                      _masterVolume = preset.toDouble();
+                      _masterMuted = false;
+                    });
+                    _send('master_audio_set', {'volume': preset, 'muted': false});
+                  },
+                  child: Text('$preset%'),
+                ),
+              ),
+              if (preset != 100) SizedBox(width: 8),
+            ],
           ],
         ),
         SizedBox(height: 18),
-        Text('Wireless Keyboard', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+
+        // WIRELESS KEYBOARD
+        Text(_t('keyboard'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
         SizedBox(height: 8),
         Row(
           children: [
@@ -1687,7 +2121,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                   }
                 },
                 decoration: InputDecoration(
-                  hintText: 'Type directly onto PC...',
+                  hintText: _t('keyboard_hint'),
                   isDense: true,
                   filled: true,
                   fillColor: kSurface,
@@ -1704,7 +2138,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                   _kbdCtrl.clear();
                 }
               },
-              child: Text('Type'),
+              child: Text(_t('send')),
             ),
           ],
         ),
@@ -1719,11 +2153,13 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           ],
         ),
         SizedBox(height: 18),
-        Text('Presenter Remote', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+
+        // PRESENTER REMOTE
+        Text(_t('presenter'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
         SizedBox(height: 8),
         Row(
           children: [
-            Expanded(child: OutlinedButton(onPressed: () => _send('presenter', {'action': 'start'}), child: Text('Start F5'))),
+            Expanded(child: OutlinedButton(onPressed: () => _send('presenter', {'action': 'start'}), child: Text('F5'))),
             SizedBox(width: 6),
             Expanded(child: OutlinedButton(onPressed: () => _send('presenter', {'action': 'prev'}), child: Text('Prev'))),
             SizedBox(width: 6),
@@ -1733,28 +2169,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           ],
         ),
         SizedBox(height: 18),
-        Text('Media & Volume', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
-        SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'previous'}), child: Icon(Icons.skip_previous_rounded, size: 20))),
-            SizedBox(width: 8),
-            Expanded(child: FilledButton(onPressed: () => _send('media_control', {'action': 'play_pause'}), child: Icon(Icons.play_arrow_rounded, size: 20))),
-            SizedBox(width: 8),
-            Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'next'}), child: Icon(Icons.skip_next_rounded, size: 20))),
-          ],
-        ),
-        SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'vol_down'}), child: Text('Vol -'))),
-            SizedBox(width: 8),
-            Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'vol_up'}), child: Text('Vol +'))),
-            SizedBox(width: 8),
-            Expanded(child: OutlinedButton(onPressed: () => _send('media_control', {'action': 'mute'}), child: Text('Mute'))),
-          ],
-        ),
-        SizedBox(height: 18),
+
+        // APP VOLUME MIXER
         Row(
           children: [
             Expanded(child: Text(_t('app_mixer'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
@@ -1812,32 +2228,105 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   }
 
   Widget _buildScreenAndToolsTab() {
+    final bat = (_pcStats?['battery_percent'] as num?)?.toInt() ?? -1;
+    final diskFree = _pcStats?['disk_free_gb'];
+    final diskTot = _pcStats?['disk_total_gb'];
+    final upMin = (_pcStats?['uptime_min'] as num?)?.toInt() ?? 0;
+
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        if (_pcStats != null) ...[
+        // LIVE PC HARDWARE MONITOR
+        Row(
+          children: [
+            Expanded(child: Text(_t('pc_hardware'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            TextButton(onPressed: () => _send('pc_stats_req', {}), child: Text('Refresh')),
+          ],
+        ),
+        if (_pcStats != null)
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
-            child: Row(
+            child: Column(
               children: [
-                Icon(Icons.memory_outlined, size: 18, color: kSecondary),
-                SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'CPU ${_pcStats!['cpu_percent'] ?? 0}% · RAM ${_pcStats!['ram_used_gb'] ?? 0}/${_pcStats!['ram_total_gb'] ?? 0} GB',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: kText),
-                  ),
+                Row(
+                  children: [
+                    Expanded(child: _hwStatTile('CPU', '${_pcStats!['cpu_percent'] ?? 0}%')),
+                    Expanded(child: _hwStatTile('RAM', '${_pcStats!['ram_used_gb'] ?? 0}/${_pcStats!['ram_total_gb'] ?? 0} GB')),
+                    Expanded(child: _hwStatTile('Disk C:', diskTot != null && diskTot != 0 ? '$diskFree/$diskTot GB' : '—')),
+                  ],
                 ),
-                TextButton(onPressed: () => _send('pc_stats_req', {}), child: Text('Refresh')),
+                SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(child: _hwStatTile('Battery', bat >= 0 ? '$bat%' : 'AC')),
+                    Expanded(child: _hwStatTile('Uptime', '${(upMin / 60).floor()}h ${upMin % 60}m')),
+                    Expanded(child: _hwStatTile('Cores', '${_pcStats!['cpu_cores'] ?? 0}')),
+                  ],
+                ),
               ],
             ),
           ),
-          SizedBox(height: 16),
+        SizedBox(height: 18),
+
+        // CUSTOM PC MACROS
+        if (_macros.isNotEmpty) ...[
+          Text(_t('pc_macros'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+          SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: _macros
+                .map(
+                  (m) => ActionChip(
+                    avatar: Icon(Icons.bolt_rounded, size: 16, color: kAccent),
+                    label: Text('${m['label'] ?? 'Macro'}', style: TextStyle(color: kText, fontSize: 12.5)),
+                    backgroundColor: kSurface,
+                    side: BorderSide(color: kLine),
+                    onPressed: () => _send('run_macro', {'id': m['id']}),
+                  ),
+                )
+                .toList(),
+          ),
+          SizedBox(height: 18),
         ],
+
+        // PHONE SCREEN MIRROR TO PC
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Row(
+            children: [
+              Icon(Icons.cast_connected_outlined, size: 20, color: kAccent),
+              SizedBox(width: 10),
+              Expanded(child: Text(_t('screen_mirror'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+              FilledButton(
+                onPressed: () async {
+                  if (_mirroringScreen) {
+                    await _nativeChannel.invokeMethod('stopScreenMirror');
+                    setState(() => _mirroringScreen = false);
+                    await _send('screen_mirror_stopped', {});
+                  } else {
+                    final ok = await _nativeChannel.invokeMethod<bool>('startScreenMirror') ?? false;
+                    if (ok && mounted) setState(() => _mirroringScreen = true);
+                  }
+                },
+                child: Text(_mirroringScreen ? _t('stop_mirror') : _t('start_mirror')),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 18),
+
+        // PEEK PC SCREEN + SCREENSHOT TO PHONE
         Row(
           children: [
             Expanded(child: Text(_t('peek_screen'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            OutlinedButton(
+              onPressed: () => _send('screenshot_to_phone', {}),
+              child: Text(_t('pc_screenshot'), style: TextStyle(fontSize: 12)),
+            ),
+            SizedBox(width: 6),
             FilledButton(
               onPressed: _peekingScreen
                   ? null
@@ -1845,7 +2334,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                       setState(() => _peekingScreen = true);
                       _send('peek_screen_req', {});
                     },
-              child: Text(_peekingScreen ? 'Capturing...' : 'Capture Screen'),
+              child: Text(_peekingScreen ? '...' : 'Peek'),
             ),
           ],
         ),
@@ -1856,28 +2345,30 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           clipBehavior: Clip.antiAlias,
           child: _pcScreenBytes != null
               ? Image.memory(_pcScreenBytes!, fit: BoxFit.contain)
-              : Center(child: Text('Tap Capture Screen to preview your PC.', style: TextStyle(fontSize: 13, color: kSecondary))),
+              : Center(child: Text(_t('peek_screen'), style: TextStyle(fontSize: 13, color: kSecondary))),
         ),
         SizedBox(height: 20),
-        Text('Find & Security Controls', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+
+        // FIND & SECURITY CONTROLS
+        Text(_t('find_security'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
         SizedBox(height: 10),
         Row(
           children: [
-            Expanded(child: FilledButton.icon(onPressed: () => _send('ring_pc', {}), icon: Icon(Icons.notifications_active_outlined, size: 17), label: Text('Ring PC'))),
+            Expanded(child: FilledButton.icon(onPressed: () => _send('ring_pc', {}), icon: Icon(Icons.notifications_active_outlined, size: 17), label: Text(_t('ring_pc')))),
             SizedBox(width: 8),
-            Expanded(child: OutlinedButton.icon(onPressed: () => _send('stop_ring_pc', {}), icon: Icon(Icons.volume_off_outlined, size: 17), label: Text('Stop Alarm'))),
+            Expanded(child: OutlinedButton.icon(onPressed: () => _send('stop_ring_pc', {}), icon: Icon(Icons.volume_off_outlined, size: 17), label: Text(_t('stop_alarm')))),
           ],
         ),
         SizedBox(height: 8),
         Row(
           children: [
-            Expanded(child: OutlinedButton.icon(onPressed: () => _send('lock_pc', {}), icon: Icon(Icons.lock_outline_rounded, size: 17), label: Text('Lock PC'))),
+            Expanded(child: OutlinedButton.icon(onPressed: () => _send('lock_pc', {}), icon: Icon(Icons.lock_outline_rounded, size: 17), label: Text(_t('lock_pc')))),
             SizedBox(width: 8),
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: () => _confirmPowerAction('Sleep PC?', 'Put $_hostName into sleep mode?', () => _send('sleep_pc', {})),
+                onPressed: () => _confirmPowerAction(_t('sleep_pc'), 'Put $_hostName into sleep mode?', () => _send('sleep_pc', {})),
                 icon: Icon(Icons.bedtime_outlined, size: 17),
-                label: Text('Sleep PC'),
+                label: Text(_t('sleep_pc')),
               ),
             ),
           ],
@@ -1885,13 +2376,13 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         SizedBox(height: 8),
         Row(
           children: [
-            Expanded(child: OutlinedButton.icon(onPressed: () => _send('quick_action', {'action': 'screen_off'}), icon: Icon(Icons.monitor_outlined, size: 17), label: Text('Screen Off'))),
+            Expanded(child: OutlinedButton.icon(onPressed: () => _send('quick_action', {'action': 'screen_off'}), icon: Icon(Icons.monitor_outlined, size: 17), label: Text(_t('screen_off')))),
             SizedBox(width: 8),
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: () => _confirmPowerAction('Shutdown PC in 60s?', 'You can cancel within 60 seconds.', () => _send('quick_action', {'action': 'shutdown_60'})),
+                onPressed: () => _confirmPowerAction(_t('shutdown_60'), 'Cancelable within 60 seconds.', () => _send('quick_action', {'action': 'shutdown_60'})),
                 icon: Icon(Icons.power_settings_new_rounded, size: 17),
-                label: Text('Shutdown'),
+                label: Text(_t('shutdown_60')),
               ),
             ),
           ],
@@ -1915,6 +2406,17 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             ),
           ),
         ],
+      ],
+    );
+  }
+
+  Widget _hwStatTile(String label, String value) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: TextStyle(fontSize: 11, color: kSecondary)),
+        SizedBox(height: 2),
+        Text(value, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText), overflow: TextOverflow.ellipsis),
       ],
     );
   }
@@ -1971,12 +2473,46 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             ],
           ),
         ),
+        SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Row(
+            children: [
+              Icon(Icons.shield_outlined, size: 20, color: kSecondary),
+              SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_t('bg_service'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: kText)),
+                    Text(_t('bg_service_sub'), style: TextStyle(fontSize: 11.5, color: kSecondary)),
+                  ],
+                ),
+              ),
+              Switch(
+                value: _bgServiceEnabled,
+                activeThumbColor: kAccent,
+                onChanged: (v) {
+                  setState(() => _bgServiceEnabled = v);
+                  if (_paired) {
+                    _nativeChannel.invokeMethod('setForegroundService', {
+                      'enabled': v,
+                      'title': 'Kairo',
+                      'text': 'Connected to $_hostName',
+                    });
+                  }
+                },
+              ),
+            ],
+          ),
+        ),
         SizedBox(height: 18),
         Text('Permissions & Sync', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
         SizedBox(height: 10),
         _settingsTile(
           icon: Icons.notifications_outlined,
-          title: 'Notification Sync & Quick Reply',
+          title: _t('notif_sync'),
           subtitle: 'Mirror phone alerts and reply from PC',
           active: _isNotifEnabled,
           onTap: () => _nativeChannel.invokeMethod('openNotificationSettings'),
@@ -1984,7 +2520,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         SizedBox(height: 8),
         _settingsTile(
           icon: Icons.lock_outline_rounded,
-          title: 'Remote Lock Phone',
+          title: _t('remote_lock'),
           subtitle: 'Allow Kairo PC to lock this screen',
           active: _isAdminActive,
           onTap: () => _nativeChannel.invokeMethod('requestDeviceAdmin'),
@@ -1992,7 +2528,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         SizedBox(height: 8),
         _settingsTile(
           icon: Icons.photo_library_outlined,
-          title: 'Recent Photos Access',
+          title: _t('photos_access'),
           subtitle: 'Show recent camera photos in PC Photos tab',
           active: _hasPhotosPerm,
           onTap: () async {
@@ -2108,6 +2644,283 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _KairoTrackpadSurface extends StatefulWidget {
+  final Color bgColor;
+  final Color borderColor;
+  final Color textColor;
+  final String hint;
+  final double sensitivity;
+  final void Function(int dx, int dy) onMove;
+  final void Function(int dy) onScroll;
+  final void Function(String button) onClick;
+
+  const _KairoTrackpadSurface({
+    required this.bgColor,
+    required this.borderColor,
+    required this.textColor,
+    required this.hint,
+    required this.sensitivity,
+    required this.onMove,
+    required this.onScroll,
+    required this.onClick,
+  });
+
+  @override
+  State<_KairoTrackpadSurface> createState() => _KairoTrackpadSurfaceState();
+}
+
+class _KairoTrackpadSurfaceState extends State<_KairoTrackpadSurface> {
+  final Set<int> _pointers = {};
+  int _maxPointersInGesture = 0;
+  DateTime? _downAt;
+  double _totalMoved = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (ev) {
+        if (_pointers.isEmpty) {
+          _downAt = DateTime.now();
+          _totalMoved = 0;
+          _maxPointersInGesture = 1;
+        }
+        _pointers.add(ev.pointer);
+        if (_pointers.length > _maxPointersInGesture) {
+          _maxPointersInGesture = _pointers.length;
+        }
+      },
+      onPointerMove: (ev) {
+        _totalMoved += ev.delta.distance;
+        if (_pointers.length == 1) {
+          final dx = (ev.delta.dx * widget.sensitivity).round();
+          final dy = (ev.delta.dy * widget.sensitivity).round();
+          if (dx != 0 || dy != 0) widget.onMove(dx, dy);
+        } else if (_pointers.length >= 2) {
+          final sdy = (-ev.delta.dy * 6).round();
+          if (sdy.abs() >= 6) widget.onScroll(sdy);
+        }
+      },
+      onPointerUp: (ev) {
+        _pointers.remove(ev.pointer);
+        if (_pointers.isEmpty && _downAt != null) {
+          final dur = DateTime.now().difference(_downAt!).inMilliseconds;
+          if (dur < 220 && _totalMoved < 12) {
+            widget.onClick(_maxPointersInGesture >= 2 ? 'right' : 'left');
+          }
+          _downAt = null;
+        }
+      },
+      onPointerCancel: (ev) => _pointers.remove(ev.pointer),
+      child: Container(
+        width: double.infinity,
+        height: double.infinity,
+        decoration: BoxDecoration(
+          color: widget.bgColor,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: widget.borderColor),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.mouse_outlined, size: 32, color: widget.textColor),
+              SizedBox(height: 8),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Text(
+                  widget.hint,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: widget.textColor),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FullScreenTrackpadPage extends StatefulWidget {
+  final MintuPalette palette;
+  final String lang;
+  final double initialSpeed;
+  final ValueChanged<double> onSpeedChanged;
+  final Future<void> Function(String type, Map<String, dynamic> payload) onSend;
+
+  const _FullScreenTrackpadPage({
+    required this.palette,
+    required this.lang,
+    required this.initialSpeed,
+    required this.onSpeedChanged,
+    required this.onSend,
+  });
+
+  @override
+  State<_FullScreenTrackpadPage> createState() => _FullScreenTrackpadPageState();
+}
+
+class _FullScreenTrackpadPageState extends State<_FullScreenTrackpadPage> {
+  late double _speed;
+  bool _showKbd = false;
+  final _kbdCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _speed = widget.initialSpeed;
+  }
+
+  @override
+  void dispose() {
+    _kbdCtrl.dispose();
+    super.dispose();
+  }
+
+  String _t(String k) => trMobile(widget.lang, k);
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    return Scaffold(
+      backgroundColor: p.bg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 6, 12, 6),
+              child: Row(
+                children: [
+                  IconButton(
+                    icon: Icon(Icons.close_fullscreen_rounded, color: p.text),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  Text(_t('touchpad'), style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: p.text)),
+                  const Spacer(),
+                  Text('${_speed.toStringAsFixed(1)}x', style: TextStyle(fontSize: 12, color: p.secondary)),
+                  SizedBox(
+                    width: 105,
+                    child: Slider(
+                      value: _speed,
+                      min: 0.8,
+                      max: 3.5,
+                      activeColor: p.accent,
+                      onChanged: (v) {
+                        setState(() => _speed = v);
+                        widget.onSpeedChanged(v);
+                      },
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.keyboard_outlined, color: _showKbd ? p.accent : p.text),
+                    onPressed: () => setState(() => _showKbd = !_showKbd),
+                  ),
+                ],
+              ),
+            ),
+            if (_showKbd)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _kbdCtrl,
+                        autofocus: true,
+                        onSubmitted: (v) {
+                          if (v.isNotEmpty) {
+                            widget.onSend('key_type', {'text': v});
+                            _kbdCtrl.clear();
+                          }
+                        },
+                        decoration: InputDecoration(
+                          hintText: _t('keyboard_hint'),
+                          isDense: true,
+                          filled: true,
+                          fillColor: p.surface,
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: p.line)),
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: 6),
+                    IconButton(
+                      icon: Icon(Icons.backspace_outlined, color: p.text),
+                      onPressed: () => widget.onSend('key_special', {'key': 'backspace'}),
+                    ),
+                    FilledButton(
+                      onPressed: () {
+                        if (_kbdCtrl.text.isNotEmpty) {
+                          widget.onSend('key_type', {'text': _kbdCtrl.text});
+                          _kbdCtrl.clear();
+                        }
+                      },
+                      child: Text(_t('send')),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: _KairoTrackpadSurface(
+                  bgColor: p.surface,
+                  borderColor: p.line,
+                  textColor: p.secondary,
+                  hint: _t('touchpad_hint'),
+                  sensitivity: _speed,
+                  onMove: (dx, dy) => widget.onSend('mouse_move', {'dx': dx, 'dy': dy}),
+                  onScroll: (dy) => widget.onSend('mouse_scroll', {'dy': dy}),
+                  onClick: (btn) => widget.onSend('mouse_click', {'button': btn}),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: SizedBox(
+                      height: 48,
+                      child: OutlinedButton(
+                        onPressed: () => widget.onSend('mouse_click', {'button': 'left'}),
+                        child: Text(_t('left_click')),
+                      ),
+                    ),
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: SizedBox(
+                      height: 48,
+                      child: OutlinedButton(
+                        onPressed: () => widget.onSend('mouse_click', {'button': 'middle'}),
+                        child: Text(_t('middle_click')),
+                      ),
+                    ),
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    flex: 3,
+                    child: SizedBox(
+                      height: 48,
+                      child: OutlinedButton(
+                        onPressed: () => widget.onSend('mouse_click', {'button': 'right'}),
+                        child: Text(_t('right_click')),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );

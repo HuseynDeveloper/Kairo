@@ -11,17 +11,30 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.ImageReader
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.StatFs
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
 import android.util.Size
@@ -45,14 +58,34 @@ class MainActivity : FlutterActivity() {
     private val reqPhotosPerm = 4810
     private val reqCapturePhoto = 4811
     private val reqOcrPhoto = 4812
+    private val reqScreenMirror = 4813
     private var methodChannel: MethodChannel? = null
     private var activeRingtone: Ringtone? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var stopAlarmRunnable: Runnable? = null
     private var pendingCaptureUri: Uri? = null
     private var pendingOcrUri: Uri? = null
+    private var torchEnabled: Boolean = false
+    private var pendingSharePayload: Map<String, Any>? = null
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var mirrorThread: HandlerThread? = null
+    private var lastFrameSentMs: Long = 0L
 
     private val allowedFolders = setOf("Download", "DCIM", "Documents", "Pictures")
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleIncomingShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -204,6 +237,55 @@ class MainActivity : FlutterActivity() {
                     val f = File(filesDir, "mintu_saved_pc.json")
                     result.success(if (f.exists()) f.readText(Charsets.UTF_8) else "")
                 }
+                "savePrefs" -> {
+                    val json = call.argument<String>("json") ?: "{}"
+                    try {
+                        File(filesDir, "kairo_prefs.json").writeText(json, Charsets.UTF_8)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "loadPrefs" -> {
+                    val f = File(filesDir, "kairo_prefs.json")
+                    result.success(if (f.exists()) f.readText(Charsets.UTF_8) else "")
+                }
+                "takePendingShare" -> {
+                    val p = pendingSharePayload
+                    pendingSharePayload = null
+                    result.success(p)
+                }
+                "setForegroundService" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val title = call.argument<String>("title") ?: "Kairo"
+                    val text = call.argument<String>("text") ?: "Connected"
+                    result.success(toggleForegroundService(enabled, title, text, false))
+                }
+                "startScreenMirror" -> {
+                    result.success(requestScreenMirror())
+                }
+                "stopScreenMirror" -> {
+                    stopScreenMirrorInternal()
+                    result.success(true)
+                }
+                "toggleTorch" -> {
+                    result.success(toggleFlashlight())
+                }
+                "setRingerMode" -> {
+                    val mode = call.argument<String>("mode") ?: "normal"
+                    result.success(applyRingerMode(mode))
+                }
+                "setMediaVolume" -> {
+                    val pct = (call.argument<Int>("volume") ?: 50).coerceIn(0, 100)
+                    result.success(applyMediaVolume(pct))
+                }
+                "dialNumber" -> {
+                    val num = call.argument<String>("number") ?: ""
+                    result.success(openDialer(num))
+                }
+                "getPhoneTelemetry" -> {
+                    result.success(readPhoneTelemetry())
+                }
                 else -> result.notImplemented()
             }
         }
@@ -249,6 +331,8 @@ class MainActivity : FlutterActivity() {
                 } catch (_: Exception) {
                 }
             }
+        } else if (requestCode == reqScreenMirror && resultCode == Activity.RESULT_OK && data != null) {
+            beginMediaProjection(resultCode, data)
         }
     }
 
@@ -256,6 +340,7 @@ class MainActivity : FlutterActivity() {
         MintuNotificationBus.listener = null
         MintuNotificationBus.callListener = null
         stopAlarm()
+        stopScreenMirrorInternal()
         super.onDestroy()
     }
 
@@ -607,5 +692,266 @@ class MainActivity : FlutterActivity() {
             FileOutputStream(out).use { it.write(bytes) }
             out.absolutePath
         }
+    }
+
+    private fun toggleForegroundService(enabled: Boolean, title: String, text: String, mirror: Boolean): Boolean {
+        return try {
+            val svc = Intent(this, KairoForegroundService::class.java).apply {
+                putExtra(KairoForegroundService.EXTRA_TITLE, title)
+                putExtra(KairoForegroundService.EXTRA_TEXT, text)
+                putExtra(KairoForegroundService.EXTRA_MIRROR, mirror)
+            }
+            if (enabled) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc)
+                } else {
+                    startService(svc)
+                }
+            } else {
+                stopService(svc)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun requestScreenMirror(): Boolean {
+        return try {
+            toggleForegroundService(true, "Kairo Screen Mirror", "Streaming screen over local Wi-Fi", true)
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            startActivityForResult(mpm.createScreenCaptureIntent(), reqScreenMirror)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun beginMediaProjection(resultCode: Int, data: Intent) {
+        stopScreenMirrorInternal()
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val mp = mpm.getMediaProjection(resultCode, data) ?: return
+            mediaProjection = mp
+            mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    stopScreenMirrorInternal()
+                    mainHandler.post { methodChannel?.invokeMethod("onScreenMirrorStopped", null) }
+                }
+            }, mainHandler)
+
+            val dm = resources.displayMetrics
+            val scale = if (dm.widthPixels > 480) 480f / dm.widthPixels.toFloat() else 1f
+            val w = (dm.widthPixels * scale).toInt().coerceAtLeast(240)
+            val h = (dm.heightPixels * scale).toInt().coerceAtLeast(320)
+
+            val thread = HandlerThread("KairoMirrorThread").apply { start() }
+            mirrorThread = thread
+            val handler = Handler(thread.looper)
+
+            val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            imageReader = reader
+            reader.setOnImageAvailableListener({ rdr ->
+                val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
+                try {
+                    val now = System.currentTimeMillis()
+                    if (now - lastFrameSentMs < 200L) return@setOnImageAvailableListener
+                    lastFrameSentMs = now
+                    val plane = img.planes[0]
+                    val buffer = plane.buffer
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = rowStride - pixelStride * w
+                    val bmp = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+                    bmp.copyPixelsFromBuffer(buffer)
+                    val cropped = if (bmp.width != w) Bitmap.createBitmap(bmp, 0, 0, w, h) else bmp
+                    val baos = ByteArrayOutputStream()
+                    cropped.compress(Bitmap.CompressFormat.JPEG, 58, baos)
+                    if (cropped !== bmp) cropped.recycle()
+                    bmp.recycle()
+                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                    mainHandler.post {
+                        methodChannel?.invokeMethod("onScreenFrame", mapOf("jpg_b64" to b64))
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    img.close()
+                }
+            }, handler)
+
+            virtualDisplay = mp.createVirtualDisplay(
+                "KairoMirror",
+                w,
+                h,
+                dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler
+            )
+        } catch (_: Exception) {
+            stopScreenMirrorInternal()
+        }
+    }
+
+    private fun stopScreenMirrorInternal() {
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        mediaProjection = null
+        try { mirrorThread?.quitSafely() } catch (_: Exception) {}
+        mirrorThread = null
+    }
+
+    private fun toggleFlashlight(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val camId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return false
+            torchEnabled = !torchEnabled
+            cm.setTorchMode(camId, torchEnabled)
+            torchEnabled
+        } catch (_: Exception) {
+            torchEnabled
+        }
+    }
+
+    private fun applyRingerMode(mode: String): Boolean {
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.ringerMode = when (mode.lowercase()) {
+                "silent" -> AudioManager.RINGER_MODE_SILENT
+                "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
+                else -> AudioManager.RINGER_MODE_NORMAL
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun applyMediaVolume(pct: Int): Boolean {
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val target = ((pct / 100.0) * max).toInt().coerceIn(0, max)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openDialer(raw: String): Boolean {
+        val clean = raw.replace(Regex("[^0-9+*#-]"), "")
+        if (clean.isEmpty()) return false
+        return try {
+            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readPhoneTelemetry(): Map<String, Any> {
+        var freeGb = 0.0
+        var totalGb = 0.0
+        try {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            freeGb = Math.round((stat.availableBytes / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0
+            totalGb = Math.round((stat.totalBytes / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0
+        } catch (_: Exception) {}
+
+        var ringer = "normal"
+        var mediaVol = 50
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            ringer = when (am.ringerMode) {
+                AudioManager.RINGER_MODE_SILENT -> "silent"
+                AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+                else -> "normal"
+            }
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            mediaVol = ((am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100.0) / max).toInt()
+        } catch (_: Exception) {}
+
+        var ssid = ""
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val rawSsid = wm.connectionInfo?.ssid ?: ""
+            if (rawSsid.isNotBlank() && rawSsid != "<unknown ssid>") {
+                ssid = rawSsid.trim('"')
+            }
+        } catch (_: Exception) {}
+
+        return mapOf(
+            "free_gb" to freeGb,
+            "total_gb" to totalGb,
+            "wifi_ssid" to ssid,
+            "torch_on" to torchEnabled,
+            "ringer_mode" to ringer,
+            "media_vol" to mediaVol
+        )
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        } catch (_: Exception) {}
+        return "shared_${System.currentTimeMillis()}.bin"
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val act = intent.action ?: return
+        if (act != Intent.ACTION_SEND && act != Intent.ACTION_SEND_MULTIPLE) return
+
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (!sharedText.isNullOrBlank() && act == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val payload = mapOf<String, Any>("type" to "text", "text" to sharedText)
+            pendingSharePayload = payload
+            mainHandler.post { methodChannel?.invokeMethod("onSharedPayload", payload) }
+            return
+        }
+
+        val uris = mutableListOf<Uri>()
+        if (act == Intent.ACTION_SEND) {
+            @Suppress("DEPRECATION")
+            val u = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            if (u != null) uris.add(u)
+        } else {
+            @Suppress("DEPRECATION")
+            val list = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            if (list != null) uris.addAll(list)
+        }
+        if (uris.isEmpty()) return
+
+        Thread {
+            val filesList = mutableListOf<Map<String, Any>>()
+            for (u in uris.take(10)) {
+                try {
+                    val bytes = contentResolver.openInputStream(u)?.use { it.readBytes() } ?: continue
+                    if (bytes.isEmpty() || bytes.size > 40 * 1024 * 1024) continue
+                    filesList.add(mapOf("name" to queryDisplayName(u), "bytes" to bytes))
+                } catch (_: Exception) {}
+            }
+            if (filesList.isNotEmpty()) {
+                val payload = mapOf<String, Any>("type" to "files", "files" to filesList)
+                pendingSharePayload = payload
+                mainHandler.post { methodChannel?.invokeMethod("onSharedPayload", payload) }
+            }
+        }.start()
     }
 }

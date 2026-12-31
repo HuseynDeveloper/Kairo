@@ -532,6 +532,53 @@ public static class MintuAudioMixer {
     [PreserveSig] int SetMute(bool bMute, ref Guid EventContext);
     [PreserveSig] int GetMute(out bool pbMute);
   }
+  [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IAudioEndpointVolume {
+    int NotImpl1(); int NotImpl2(); int NotImpl3(); int NotImpl4();
+    [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
+    int NotImpl6();
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+    int NotImpl8(); int NotImpl9(); int NotImpl10(); int NotImpl11();
+    [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid pguidEventContext);
+    [PreserveSig] int GetMute(out bool pbMute);
+  }
+
+  public static string GetMasterJson() {
+    try {
+      var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+      IMMDevice dev;
+      enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+      var iid = typeof(IAudioEndpointVolume).GUID;
+      object epObj;
+      dev.Activate(ref iid, 23, IntPtr.Zero, out epObj);
+      var ep = (IAudioEndpointVolume)epObj;
+      float lvl; bool muted;
+      ep.GetMasterVolumeLevelScalar(out lvl);
+      ep.GetMute(out muted);
+      return "{\\"volume\\":" + Math.Round(lvl * 100) + ",\\"muted\\":" + (muted ? "true" : "false") + "}";
+    } catch { return "{\\"volume\\":50,\\"muted\\":false}"; }
+  }
+
+  public static bool SetMaster(int levelPct, int muteMode) {
+    try {
+      var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+      IMMDevice dev;
+      enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+      var iid = typeof(IAudioEndpointVolume).GUID;
+      object epObj;
+      dev.Activate(ref iid, 23, IntPtr.Zero, out epObj);
+      var ep = (IAudioEndpointVolume)epObj;
+      var g = Guid.Empty;
+      if (levelPct >= 0) {
+        float f = Math.Max(0f, Math.Min(1f, levelPct / 100f));
+        ep.SetMasterVolumeLevelScalar(f, ref g);
+      }
+      if (muteMode >= 0) {
+        ep.SetMute(muteMode == 1, ref g);
+      }
+      return true;
+    } catch { return false; }
+  }
 
   public static string ListJson() {
     var rows = new List<string>();
@@ -635,4 +682,218 @@ ${AUDIO_COM_CS}
 `;
   const res = await runEncodedPs(ps, 5000);
   return res.ok;
+}
+
+export async function getMasterAudio() {
+  if (process.platform !== "win32") return { volume: 50, muted: false };
+  const ps = `
+Add-Type -TypeDefinition @"
+${AUDIO_COM_CS}
+"@
+[MintuAudioMixer]::GetMasterJson()
+`;
+  const res = await runEncodedPs(ps, 5000);
+  if (!res.ok) return { volume: 50, muted: false };
+  try {
+    const j = JSON.parse(res.stdout.trim());
+    return { volume: Number(j.volume ?? 50), muted: Boolean(j.muted) };
+  } catch {
+    return { volume: 50, muted: false };
+  }
+}
+
+export async function setMasterAudio(volumePct, muted) {
+  if (process.platform !== "win32") return false;
+  const safeVol = volumePct === undefined || volumePct === null ? -1 : Math.max(0, Math.min(100, Math.round(Number(volumePct))));
+  const muteMode = muted === undefined || muted === null ? -1 : (muted ? 1 : 0);
+  const ps = `
+Add-Type -TypeDefinition @"
+${AUDIO_COM_CS}
+"@
+[MintuAudioMixer]::SetMaster(${safeVol}, ${muteMode}) | Out-Null
+`;
+  const res = await runEncodedPs(ps, 5000);
+  return res.ok;
+}
+
+let cachedMediaInfo = { title: "", artist: "", app: "", playing: false, ts: 0 };
+
+/** Reads Windows SMTC (System Media Transport Controls) Now Playing info. */
+export async function getNowPlayingMedia() {
+  if (process.platform !== "win32") return { title: "", artist: "", app: "", playing: false };
+  if (Date.now() - cachedMediaInfo.ts < 1800) {
+    return {
+      title: cachedMediaInfo.title,
+      artist: cachedMediaInfo.artist,
+      app: cachedMediaInfo.app,
+      playing: cachedMediaInfo.playing,
+    };
+  }
+  const ps = `
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
+  function AwaitOp($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(2000) | Out-Null
+    return $netTask.Result
+  }
+  $mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+  $propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType=WindowsRuntime]
+  $mgr = AwaitOp ($mgrType::RequestAsync()) $mgrType
+  $sess = $mgr.GetCurrentSession()
+  if ($null -eq $sess) { '{"title":"","artist":"","app":"","playing":false}'; exit 0 }
+  $props = AwaitOp ($sess.TryGetMediaPropertiesAsync()) $propsType
+  $pb = $sess.GetPlaybackInfo()
+  $isPlaying = ($pb.PlaybackStatus.ToString() -eq 'Playing')
+  $app = [string]$sess.SourceAppUserModelId
+  if ($app -match '([^!\\\\]+)$') { $app = $Matches[1] }
+  $obj = @{ title = [string]$props.Title; artist = [string]$props.Artist; app = $app; playing = $isPlaying }
+  $obj | ConvertTo-Json -Compress
+} catch {
+  '{"title":"","artist":"","app":"","playing":false}'
+}
+`;
+  const res = await runEncodedPs(ps, 4500);
+  let out = { title: "", artist: "", app: "", playing: false };
+  if (res.ok && res.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(res.stdout.trim());
+      out = {
+        title: String(parsed.title || "").slice(0, 120),
+        artist: String(parsed.artist || "").slice(0, 100),
+        app: String(parsed.app || "").slice(0, 60),
+        playing: Boolean(parsed.playing),
+      };
+    } catch {}
+  }
+  cachedMediaInfo = { ...out, ts: Date.now() };
+  return out;
+}
+
+let cachedHwExtra = { disk_free_gb: 0, disk_total_gb: 0, battery_percent: -1, battery_charging: false, ts: 0 };
+
+export async function getExtendedSystemStats() {
+  const base = getSystemStats();
+  if (process.platform !== "win32") return { ...base, ...cachedHwExtra };
+  if (Date.now() - cachedHwExtra.ts > 8000) {
+    const ps = `
+$drv = Get-PSDrive -Name C -ErrorAction SilentlyContinue
+$freeGb = if ($drv) { [math]::Round($drv.Free / 1GB, 1) } else { 0 }
+$totGb = if ($drv) { [math]::Round(($drv.Free + $drv.Used) / 1GB, 1) } else { 0 }
+$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$bp = if ($bat) { [int]$bat.EstimatedChargeRemaining } else { -1 }
+$bc = if ($bat) { $bat.BatteryStatus -eq 2 -or $bat.BatteryStatus -eq 6 } else { $false }
+@{ disk_free_gb = $freeGb; disk_total_gb = $totGb; battery_percent = $bp; battery_charging = $bc } | ConvertTo-Json -Compress
+`;
+    const res = await runEncodedPs(ps, 4000);
+    if (res.ok && res.stdout.trim()) {
+      try {
+        const j = JSON.parse(res.stdout.trim());
+        cachedHwExtra = {
+          disk_free_gb: Number(j.disk_free_gb || 0),
+          disk_total_gb: Number(j.disk_total_gb || 0),
+          battery_percent: Number(j.battery_percent ?? -1),
+          battery_charging: Boolean(j.battery_charging),
+          ts: Date.now(),
+        };
+      } catch {}
+    }
+  }
+  return {
+    ...base,
+    disk_free_gb: cachedHwExtra.disk_free_gb,
+    disk_total_gb: cachedHwExtra.disk_total_gb,
+    battery_percent: cachedHwExtra.battery_percent,
+    battery_charging: cachedHwExtra.battery_charging,
+  };
+}
+
+/** Reads an image (e.g. Win+Shift+S screenshot) from the Windows clipboard as a PNG Buffer. */
+export async function readClipboardImagePng() {
+  if (process.platform !== "win32") return null;
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if (-not [System.Windows.Forms.Clipboard]::ContainsImage()) { exit 0 }
+$img = [System.Windows.Forms.Clipboard]::GetImage()
+if ($null -eq $img) { exit 0 }
+$ms = New-Object System.IO.MemoryStream
+$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+$b64 = [Convert]::ToBase64String($ms.ToArray())
+$ms.Dispose(); $img.Dispose()
+Write-Output $b64
+`;
+  const res = await runEncodedPs(ps, 6000);
+  const b64 = res.stdout.trim();
+  if (!res.ok || !b64) return null;
+  try {
+    return Buffer.from(b64, "base64");
+  } catch {
+    return null;
+  }
+}
+
+/** Copies a local image file (PNG/JPG) into the Windows clipboard. */
+export async function writeClipboardImage(filePath) {
+  if (process.platform !== "win32" || !filePath || !fs.existsSync(filePath)) return false;
+  const b64Path = Buffer.from(String(filePath), "utf8").toString("base64");
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Path}'))
+$img = [System.Drawing.Image]::FromFile($p)
+[System.Windows.Forms.Clipboard]::SetImage($img)
+$img.Dispose()
+`;
+  const res = await runEncodedPs(ps, 5000);
+  return res.ok;
+}
+
+const SAFE_MACRO_APPS = {
+  vscode: { file: "cmd.exe", args: ["/c", "start", "", "code"] },
+  notepad: { file: "notepad.exe", args: [] },
+  calc: { file: "calc.exe", args: [] },
+  explorer: { file: "explorer.exe", args: [] },
+  terminal: { file: "wt.exe", args: [] },
+  taskmgr: { file: "taskmgr.exe", args: [] },
+  settings: { file: "cmd.exe", args: ["/c", "start", "", "ms-settings:"] },
+  paint: { file: "mspaint.exe", args: [] },
+};
+
+/** Executes a strictly allowlisted PC Macro (zero arbitrary shell interpolation). */
+export async function runSafePcMacro(macro) {
+  if (!macro || typeof macro !== "object") return false;
+  const action = String(macro.action || "");
+  const arg = String(macro.arg || "").trim();
+
+  if (action === "open_app") {
+    const spec = SAFE_MACRO_APPS[arg.toLowerCase()];
+    if (!spec || process.platform !== "win32") return false;
+    return new Promise((resolve) => {
+      execFile(spec.file, spec.args, { windowsHide: true }, () => resolve(true));
+    });
+  }
+  if (action === "open_url") {
+    return openSafeUrlOnPc(arg);
+  }
+  if (action === "media_key") {
+    return triggerMediaAction(arg || "play_pause");
+  }
+  if (action === "lock_pc") {
+    return lockPc();
+  }
+  if (action === "turn_off_screen") {
+    return turnOffMonitor();
+  }
+  if (action === "mute_master") {
+    const cur = await getMasterAudio();
+    return setMasterAudio(-1, !cur.muted);
+  }
+  if (action === "set_volume") {
+    const v = Math.max(0, Math.min(100, Math.round(Number(arg) || 50)));
+    return setMasterAudio(v, false);
+  }
+  return false;
 }

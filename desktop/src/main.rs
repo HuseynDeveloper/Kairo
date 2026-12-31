@@ -32,7 +32,91 @@ enum UserEvent {
     MenuToggleAutoStart,
     MenuToggleContextMenu,
     MenuAllowFirewall,
+    HotkeyToggleWindow,
     MenuQuit,
+}
+
+#[cfg(target_os = "windows")]
+mod win_hotkeys {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+    use tao::event_loop::EventLoopProxy;
+
+    use crate::{UserEvent, HOST_PORT};
+
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const WM_HOTKEY: u32 = 0x0312;
+    const VK_K: u32 = 0x4B;
+    const VK_V: u32 = 0x56;
+    const ID_TOGGLE_WIN: i32 = 1;
+    const ID_SEND_CLIP: i32 = 2;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn GetMessageW(lp_msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+    }
+
+    fn trigger_send_current_clipboard() {
+        let addr: SocketAddr = ([127, 0, 0, 1], HOST_PORT).into();
+        if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            let req = format!(
+                "POST /api/send-current-clipboard HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                HOST_PORT
+            );
+            let _ = s.write_all(req.as_bytes());
+        }
+    }
+
+    pub fn spawn(proxy: EventLoopProxy<UserEvent>) {
+        thread::spawn(move || unsafe {
+            let _ = RegisterHotKey(0, ID_TOGGLE_WIN, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_K);
+            let _ = RegisterHotKey(0, ID_SEND_CLIP, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_V);
+            let mut msg = Msg {
+                hwnd: 0,
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+                l_private: 0,
+            };
+            while GetMessageW(&mut msg as *mut Msg, 0, 0, 0) > 0 {
+                if msg.message == WM_HOTKEY {
+                    match msg.w_param as i32 {
+                        ID_TOGGLE_WIN => {
+                            let _ = proxy.send_event(UserEvent::HotkeyToggleWindow);
+                        }
+                        ID_SEND_CLIP => {
+                            trigger_send_current_clipboard();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn is_host_listening() -> bool {
@@ -364,6 +448,11 @@ fn main() -> wry::Result<()> {
         })
         .build(&window)?;
 
+    #[cfg(target_os = "windows")]
+    win_hotkeys::spawn(proxy.clone());
+
+    let mut is_shown = true;
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
@@ -372,6 +461,18 @@ fn main() -> wry::Result<()> {
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
+                is_shown = true;
+            }
+            Event::UserEvent(UserEvent::HotkeyToggleWindow) => {
+                if is_shown {
+                    window.set_visible(false);
+                    is_shown = false;
+                } else {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    is_shown = true;
+                }
             }
             Event::UserEvent(UserEvent::MenuToggleAutoStart) => {
                 let next = !is_autostart_enabled();
@@ -396,6 +497,7 @@ fn main() -> wry::Result<()> {
                 ..
             } => {
                 window.set_visible(false);
+                is_shown = false;
             }
             Event::LoopDestroyed => {
                 if let Some(mut child) = host_child.take() {

@@ -29,7 +29,18 @@ void main() {
 
     expect(kMobileLanguages.length, 25);
     expect(trMobile('az', 'connect'), 'Qoşul');
+    expect(trMobile('az', 'tab_touchpad'), 'Mouse');
+    expect(trMobile('tr', 'fullscreen_pad'), 'Tam Ekran');
     expect(isMobileRtl('ar'), isTrue);
+    // Verify every single one of the 25 languages has complete key coverage
+    final enKeys = kMobileTranslations['en']!.keys;
+    for (final lang in kMobileLanguages) {
+      final map = kMobileTranslations[lang.code];
+      expect(map, isNotNull, reason: 'Missing language ${lang.code}');
+      for (final k in enKeys) {
+        expect(map![k], isNotNull, reason: 'Missing key $k in ${lang.code}');
+      }
+    }
   });
 
   testWidgets('Kairo renders QR pairing screen and transitions cleanly to PIN entry keypad',

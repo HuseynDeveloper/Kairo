@@ -173,11 +173,28 @@ test("Mintu Connect Host: security auth, rate limit, Find PC/Phone, bidirectiona
     const token = goodAck.payload.session_token;
     assert.equal(token.length, 64);
     assert.ok(goodAck.payload.pc_stats.ram_total_gb > 0);
-    // Drain initial photos_list_req & phone_ls_req pushed after pair_ack
+    // Drain initial photos_list_req, phone_ls_req & phone_telemetry_req pushed after pair_ack
     const initPhotosReq = await client.nextJson();
     assert.equal(initPhotosReq.type, "photos_list_req");
     const initLsReq = await client.nextJson();
     assert.equal(initLsReq.type, "phone_ls_req");
+    const initTelReq = await client.nextJson();
+    assert.equal(initTelReq.type, "phone_telemetry_req");
+
+    // Verify Notes Sync, Macros & QR Text endpoint (Protocol Rev 5)
+    client.sendJson({ v: 1, type: "notes_sync", payload: { text: "Hello shared note" } });
+    const noteAck = await client.nextJson();
+    assert.equal(noteAck.type, "notes_ack");
+    assert.equal(noteAck.payload.ok, true);
+
+    client.sendJson({ v: 1, type: "macros_req", payload: {} });
+    const macrosList = await client.nextJson();
+    assert.equal(macrosList.type, "macros_list");
+    assert.ok(Array.isArray(macrosList.payload.items) && macrosList.payload.items.length >= 4);
+
+    const qrResp = await fetch(`http://127.0.0.1:${info.httpPort}/api/qr-text?text=hello-kairo`);
+    assert.equal(qrResp.status, 200);
+    assert.ok((await qrResp.text()).includes("<svg"));
 
     // 7. Authenticated Find PC, Lock PC, Open URL safety, Presenter, Screen Peek & Photos sync
     client.sendJson({ v: 1, type: "ring_pc", payload: {} });
@@ -407,6 +424,7 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
       getElementById: getEl,
       querySelector: () => makeEl(),
       querySelectorAll: () => [],
+      addEventListener() {},
     },
     window: { addEventListener() {} },
     EventSource: class {
@@ -424,18 +442,22 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
     Number,
     Boolean,
     Math,
+    Array,
     encodeURIComponent,
   };
   const fn = new Function(...Object.keys(ctx), m[1]);
   fn(...Object.values(ctx));
   assert.equal(esInstance?.url, "/events");
 
+  // Open custom language popover and ensure SSE tick does NOT close it
+  getEl("lang-popover").classList.remove("hidden");
   esInstance.onmessage({
     data: JSON.stringify({
       pairedCount: 1,
       connectedDeviceName: "Pixel 9",
       connectionMode: "LAN",
       pin: "482916",
+      lang: "en",
       devices: [{ device_id: "d1", device_name: "Pixel 9", transport: "LAN" }],
       activeDeviceId: "d1",
       lastHeartbeat: { battery_percent: 88, is_charging: true },
@@ -443,6 +465,8 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
       receivedFiles: [],
       phonePhotos: [],
       phoneFiles: [],
+      customMacros: [{ id: "m1", label: "Lock PC", action: "lock_pc", arg: "" }],
+      trustedDevices: [{ device_id: "d1", device_name: "Pixel 9", last_seen: Date.now() }],
       cloud: { enabled: false, connected: false, peerOnline: false, relayUrl: "" },
     }),
   });
@@ -450,4 +474,5 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
   assert.equal(getEl("sidebar-device").textContent, "Pixel 9");
   assert.equal(getEl("pair-banner")._classes.has("hidden"), true);
   assert.equal(getEl("btn-send-clip").disabled, false);
+  assert.equal(getEl("lang-popover")._classes.has("hidden"), false);
 });

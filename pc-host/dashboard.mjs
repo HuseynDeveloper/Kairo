@@ -23,9 +23,10 @@ export function renderDashboardHtml({
   const pinStr = String(pin || "000000");
   const pinA = pinStr.slice(0, 3);
   const pinB = pinStr.slice(3);
-  const langOptionsHtml = SUPPORTED_LANGUAGES.map(
-    (l) => `<option value="${esc(l.code)}"${l.code === lang ? " selected" : ""}>${esc(l.name)}</option>`
+  const langButtonsHtml = SUPPORTED_LANGUAGES.map(
+    (l) => `<button type="button" class="lang-item${l.code === lang ? " active" : ""}" data-lang="${esc(l.code)}">${esc(l.name)}</button>`
   ).join("");
+  const currentLangName = (SUPPORTED_LANGUAGES.find((l) => l.code === lang) || SUPPORTED_LANGUAGES[0]).name;
   const rtlCodes = SUPPORTED_LANGUAGES.filter((l) => l.rtl).map((l) => l.code);
 
   return `<!doctype html>
@@ -1074,7 +1075,280 @@ export function renderDashboardHtml({
 
   .status-link:hover {
     color: var(--text);
-    background: rgba(29, 29, 31, 0.06);
+    background: var(--hover-bg);
+  }
+
+  /* Custom bullet-proof upward 25-language menu (never closes on SSE tick!) */
+  .lang-wrap {
+    position: relative;
+  }
+
+  .lang-popover {
+    position: absolute;
+    right: 0;
+    bottom: 30px;
+    width: 220px;
+    max-height: 290px;
+    overflow-y: auto;
+    background: var(--elevated);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    z-index: 60;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .lang-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    padding: 6px 9px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .lang-item:hover {
+    background: var(--hover-bg);
+  }
+
+  .lang-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Full-window drag-and-drop overlay */
+  .drop-overlay {
+    position: fixed;
+    inset: 12px;
+    z-index: 90;
+    border: 2px dashed var(--accent);
+    border-radius: 12px;
+    background: rgba(10, 102, 255, 0.08);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .drop-overlay-card {
+    padding: 16px 24px;
+    border-radius: 10px;
+    background: var(--elevated);
+    border: 1px solid var(--line);
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  /* Transfer progress bar */
+  .progress-wrap {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--secondary);
+  }
+
+  .progress-track {
+    flex: 1;
+    height: 5px;
+    border-radius: 99px;
+    background: var(--line);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 0.12s linear;
+  }
+
+  /* Search & filter bar */
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+
+  .filter-input {
+    flex: 1;
+    min-width: 120px;
+    padding: 5px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--elevated);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+
+  .filter-input:focus {
+    border-color: var(--accent);
+  }
+
+  /* Quick phone telemetry & controls strip */
+  .phone-controls-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+  }
+
+  .mini-pill {
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--elevated);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .mini-pill:hover:not(:disabled) {
+    background: var(--hover-bg);
+  }
+
+  .mini-pill:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .mini-pill.on {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  /* Mirror, Notes, Macros, Devices panels */
+  .mirror-stage {
+    flex: 1;
+    min-height: 260px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--sidebar);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    padding: 12px;
+  }
+
+  .mirror-img {
+    max-width: 100%;
+    max-height: 460px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    object-fit: contain;
+  }
+
+  .notes-area {
+    width: 100%;
+    min-height: 150px;
+    resize: vertical;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--elevated);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    outline: none;
+  }
+
+  .notes-area:focus {
+    border-color: var(--accent);
+  }
+
+  .macro-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .macro-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--elevated);
+  }
+
+  .macro-form {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+
+  .macro-form input, .macro-form select {
+    padding: 6px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--elevated);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+  }
+
+  /* QR Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 95;
+  }
+
+  .modal-card {
+    width: 340px;
+    background: var(--elevated);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .modal-qr-box {
+    width: 220px;
+    height: 220px;
+    background: #FFFFFF;
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+  }
+
+  .modal-qr-box svg {
+    width: 100%;
+    height: 100%;
   }
 
   @media (max-width: 1100px) {
@@ -1136,6 +1410,18 @@ export function renderDashboardHtml({
             <span class="nav-label-wrap"><span>Messages</span></span>
             <span class="nav-count pill hidden" id="count-messages">0</span>
           </button>
+          <button type="button" class="nav-btn" data-tab="mirror">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></svg>
+            <span class="nav-label-wrap"><span>Screen Mirror</span></span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="notes">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span class="nav-label-wrap"><span>Notes &amp; Macros</span></span>
+          </button>
+          <button type="button" class="nav-btn" data-tab="devices">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="10" x="4" y="4" rx="2"/><path d="M2 18h20"/></svg>
+            <span class="nav-label-wrap"><span>Devices</span></span>
+          </button>
         </nav>
 
         <div class="sidebar-actions">
@@ -1185,6 +1471,8 @@ export function renderDashboardHtml({
           <div class="send-header">
             <h2 class="section-title">Send to phone</h2>
             <div class="send-tools">
+              <button type="button" class="subtle-toggle" id="btn-send-clip-img" disabled>Clipboard Image</button>
+              <button type="button" class="subtle-toggle" id="btn-show-qr">Show as QR</button>
               <button type="button" class="subtle-toggle" id="btn-auto-clip">Auto-Clipboard: Off</button>
               <button type="button" class="text-link" id="btn-toggle-history">History</button>
             </div>
@@ -1198,10 +1486,22 @@ export function renderDashboardHtml({
               autocomplete="off"
               placeholder="Type text, paste a link, or drop a file to send..."
             />
-            <input type="file" id="pc-file-input" class="hidden" />
+            <input type="file" id="pc-file-input" class="hidden" multiple />
             <button type="button" class="attach-btn" id="btn-attach-file" disabled>Attach file</button>
             <button type="submit" class="primary-btn" id="btn-send-clip" disabled>Send</button>
           </form>
+
+          <div class="progress-wrap hidden" id="upload-progress">
+            <div class="progress-track"><div class="progress-fill" id="upload-progress-fill"></div></div>
+            <span id="upload-progress-text">0%</span>
+          </div>
+
+          <div class="phone-controls-strip">
+            <button type="button" class="mini-pill" id="btn-torch" disabled>Flashlight</button>
+            <button type="button" class="mini-pill" id="btn-ringer" disabled>Ringer: Normal</button>
+            <button type="button" class="mini-pill" id="btn-dial-toggle" disabled>Dial</button>
+            <span style="font-size:11.5px;color:var(--secondary);" id="phone-telemetry-text"></span>
+          </div>
 
           <div class="last-synced-row" id="last-synced-row">
             <span id="last-synced-label">Last synced</span>
@@ -1230,6 +1530,13 @@ export function renderDashboardHtml({
                 <div class="sub-header">
                   <h3 class="section-title" id="title-received-files">Received files</h3>
                   <button type="button" class="text-link" id="btn-open-folder">Open folder</button>
+                </div>
+                <div class="filter-bar">
+                  <input type="text" class="filter-input" id="files-search" placeholder="Search files..." />
+                  <button type="button" class="dir-chip active" data-file-filter="all">All</button>
+                  <button type="button" class="dir-chip" data-file-filter="images">Images</button>
+                  <button type="button" class="dir-chip" data-file-filter="docs">Docs</button>
+                  <button type="button" class="dir-chip" data-file-filter="archives">Archives</button>
                 </div>
                 <div id="overview-files">
                   <p class="empty-line">No files received yet.</p>
@@ -1294,6 +1601,77 @@ export function renderDashboardHtml({
           </div>
         </div>
 
+        <!-- TAB 5: LIVE PHONE SCREEN MIRROR -->
+        <div class="view-body hidden" id="view-mirror">
+          <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-mirror">Screen Mirror</h3>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="primary-btn" id="btn-start-mirror" disabled>Start Mirror</button>
+                <button type="button" class="secondary-btn" id="btn-stop-mirror" disabled>Stop Mirror</button>
+                <a class="secondary-btn hidden" id="btn-save-mirror" href="/api/phone-screen.jpg" download="KairoPhoneScreen.jpg" style="text-decoration:none;display:inline-flex;align-items:center;">Save Snapshot</a>
+              </div>
+            </div>
+            <div class="mirror-stage" id="mirror-stage">
+              <p class="empty-line" id="mirror-empty">Start Screen Mirror from here or your phone to stream live over local Wi-Fi.</p>
+              <img class="mirror-img hidden" id="mirror-img" alt="Phone Screen" />
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 6: SHARED NOTES & CUSTOM PC MACROS -->
+        <div class="view-body hidden" id="view-notes">
+          <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-shared-notes">Shared Notes</h3>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="secondary-btn" id="btn-note-qr">Show as QR</button>
+                <button type="button" class="primary-btn" id="btn-save-notes">Save</button>
+              </div>
+            </div>
+            <textarea class="notes-area" id="shared-notes-input" placeholder="Write notes, links, or code snippets synced live between PC and phone..."></textarea>
+
+            <div class="sub-header" style="margin-top:18px;">
+              <h3 class="section-title" id="title-custom-macros">PC Quick Macros</h3>
+            </div>
+            <div class="macro-grid" id="macros-list"></div>
+            <form class="macro-form" id="macro-add-form">
+              <input type="text" id="macro-label" placeholder="Macro label (e.g. Open Notepad)" required />
+              <select id="macro-action">
+                <option value="open_app">Open App (vscode/notepad/calc/terminal/explorer/taskmgr)</option>
+                <option value="open_url">Open URL (https://...)</option>
+                <option value="screenshot_to_phone">Screenshot to Phone</option>
+                <option value="mute_master">Toggle PC Mute</option>
+                <option value="set_volume">Set PC Volume (0-100)</option>
+                <option value="lock_pc">Lock PC</option>
+                <option value="turn_off_screen">Turn Off Display</option>
+              </select>
+              <input type="text" id="macro-arg" placeholder="Argument (e.g. notepad or 50)" />
+              <button type="submit" class="primary-btn" id="btn-add-macro">Add Macro</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- TAB 7: TRUSTED DEVICES & STORAGE -->
+        <div class="view-body hidden" id="view-devices">
+          <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-trusted-devices">Trusted Devices</h3>
+              <button type="button" class="secondary-btn" id="btn-clear-cache">Clear Cache</button>
+            </div>
+            <div id="trusted-devices-list">
+              <p class="empty-line">Paired devices will appear here.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- DIAL NUMBER INLINE BAR -->
+        <div class="inline-bar hidden" id="dial-bar">
+          <input type="tel" id="dial-input" placeholder="+994..." />
+          <button type="button" class="primary-btn" id="btn-send-dial">Dial</button>
+          <button type="button" class="secondary-btn" id="btn-close-dial">Cancel</button>
+        </div>
+
         <!-- OPEN URL INLINE BAR -->
         <div class="inline-bar hidden" id="open-url-bar">
           <input type="url" id="open-url-input" placeholder="https://example.com" />
@@ -1331,10 +1709,28 @@ export function renderDashboardHtml({
         <button type="button" class="status-link" id="btn-guest-drop">Guest Drop</button>
         <button type="button" class="status-link" id="btn-cloud-status">Cloud E2E: Off</button>
         <button type="button" class="status-link" id="btn-theme-toggle">${theme === "dark" ? "Dark" : "Light"}</button>
-        <select class="status-select" id="lang-select" aria-label="Language">${langOptionsHtml}</select>
+        <div class="lang-wrap">
+          <button type="button" class="status-link" id="btn-lang-picker" aria-haspopup="listbox">${esc(currentLangName)} &#9662;</button>
+          <div class="lang-popover hidden" id="lang-popover" role="listbox">${langButtonsHtml}</div>
+        </div>
         <span id="tray-status">System Tray: ${trayActive ? "Active" : "Standby"}</span>
       </div>
     </footer>
+  </div>
+
+  <!-- FULL-WINDOW DRAG-DROP OVERLAY -->
+  <div class="drop-overlay hidden" id="drop-overlay">
+    <div class="drop-overlay-card" id="drop-overlay-text">Drop files anywhere to send to phone</div>
+  </div>
+
+  <!-- SHOW-AS-QR MODAL -->
+  <div class="modal-backdrop hidden" id="qr-modal">
+    <div class="modal-card">
+      <div style="font-size:14px;font-weight:600;color:var(--text);" id="qr-modal-title">Show as QR</div>
+      <div class="modal-qr-box" id="qr-modal-box"></div>
+      <div style="font-size:12px;color:var(--secondary);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" id="qr-modal-preview"></div>
+      <button type="button" class="secondary-btn" id="btn-close-qr-modal">Close</button>
+    </div>
   </div>
 
   <script>
@@ -1389,9 +1785,41 @@ export function renderDashboardHtml({
     const guestPinText = document.getElementById("guest-pin-text");
     const btnGuestDrop = document.getElementById("btn-guest-drop");
     const btnThemeToggle = document.getElementById("btn-theme-toggle");
-    const langSelect = document.getElementById("lang-select");
+    const btnLangPicker = document.getElementById("btn-lang-picker");
+    const langPopover = document.getElementById("lang-popover");
+
+    const btnSendClipImg = document.getElementById("btn-send-clip-img");
+    const btnShowQr = document.getElementById("btn-show-qr");
+    const uploadProgress = document.getElementById("upload-progress");
+    const uploadProgressFill = document.getElementById("upload-progress-fill");
+    const uploadProgressText = document.getElementById("upload-progress-text");
+    const dropOverlay = document.getElementById("drop-overlay");
+    const dropOverlayText = document.getElementById("drop-overlay-text");
+
+    const btnTorch = document.getElementById("btn-torch");
+    const btnRinger = document.getElementById("btn-ringer");
+    const btnDialToggle = document.getElementById("btn-dial-toggle");
+    const phoneTelemetryText = document.getElementById("phone-telemetry-text");
+    const dialBar = document.getElementById("dial-bar");
+    const dialInput = document.getElementById("dial-input");
+
+    const filesSearch = document.getElementById("files-search");
+    const btnStartMirror = document.getElementById("btn-start-mirror");
+    const btnStopMirror = document.getElementById("btn-stop-mirror");
+    const btnSaveMirror = document.getElementById("btn-save-mirror");
+    const mirrorEmpty = document.getElementById("mirror-empty");
+    const mirrorImg = document.getElementById("mirror-img");
+
+    const sharedNotesInput = document.getElementById("shared-notes-input");
+    const macrosListEl = document.getElementById("macros-list");
+    const trustedDevicesList = document.getElementById("trusted-devices-list");
+
+    const qrModal = document.getElementById("qr-modal");
+    const qrModalBox = document.getElementById("qr-modal-box");
+    const qrModalPreview = document.getElementById("qr-modal-preview");
 
     const I18N = ${JSON.stringify(TRANSLATIONS)};
+    const LANG_LIST = ${JSON.stringify(SUPPORTED_LANGUAGES)};
     const RTL_LANGS = new Set(${JSON.stringify(rtlCodes)});
     let currentLang = "${esc(lang)}";
     let currentTheme = "${esc(theme === "dark" ? "dark" : "light")}";
@@ -1399,6 +1827,9 @@ export function renderDashboardHtml({
     let activeTab = "overview";
     let renderedPin = pinDisplay.getAttribute("data-pin") || "";
     let lastState = null;
+    let fileFilter = "all";
+    let lastMirrorSeq = 0;
+    let currentRinger = "normal";
 
     function tr(key) {
       return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -1407,12 +1838,19 @@ export function renderDashboardHtml({
     function applyTranslations() {
       document.documentElement.lang = currentLang;
       document.documentElement.dir = RTL_LANGS.has(currentLang) ? "rtl" : "ltr";
-      document.querySelector('[data-tab="overview"] .nav-label-wrap span').textContent = tr("overview");
-      document.querySelector('[data-tab="photos"] .nav-label-wrap span').textContent = tr("photos");
+      const setTabTxt = (tab, key) => {
+        const el = document.querySelector('[data-tab="' + tab + '"] .nav-label-wrap span');
+        if (el) el.textContent = tr(key);
+      };
+      setTabTxt("overview", "overview");
+      setTabTxt("photos", "photos");
       const fileSpans = document.querySelectorAll('[data-tab="files"] .nav-label-wrap span');
       if (fileSpans[0]) fileSpans[0].textContent = tr("files");
       if (fileSpans[1]) fileSpans[1].textContent = tr("browse_phone");
-      document.querySelector('[data-tab="messages"] .nav-label-wrap span').textContent = tr("messages");
+      setTabTxt("messages", "messages");
+      setTabTxt("mirror", "screen_mirror");
+      setTabTxt("notes", "notes_macros");
+      setTabTxt("devices", "devices");
       btnRingPhone.querySelector("span").textContent = tr("ring_phone");
       btnLockPhone.querySelector("span").textContent = tr("lock_phone");
       btnTakePhoto.querySelector("span").textContent = tr("take_photo");
@@ -1422,7 +1860,13 @@ export function renderDashboardHtml({
       clipInput.placeholder = tr("placeholder_send");
       btnAttach.textContent = tr("attach_file");
       btnSendClip.textContent = tr("send");
+      btnSendClipImg.textContent = tr("send_clip_img");
+      btnShowQr.textContent = tr("show_qr");
       btnCopyLatest.textContent = tr("copy");
+      btnTorch.textContent = tr("flashlight");
+      btnDialToggle.textContent = tr("dial_phone");
+      filesSearch.placeholder = tr("search_files");
+      dropOverlayText.textContent = tr("drop_anywhere");
       document.getElementById("btn-toggle-history").textContent = tr("history");
       document.getElementById("btn-open-folder").textContent = tr("open_folder");
       document.getElementById("pair-title-el").textContent = tr("pair_title") + " ${esc(hostName)}";
@@ -1432,6 +1876,22 @@ export function renderDashboardHtml({
       document.getElementById("title-recent-photos").textContent = tr("recent_photos");
       document.getElementById("title-received-files").textContent = tr("received_files");
       document.getElementById("title-activity").textContent = tr("activity_title");
+      document.getElementById("title-mirror").textContent = tr("screen_mirror");
+      btnStartMirror.textContent = tr("start_mirror");
+      btnStopMirror.textContent = tr("stop_mirror");
+      btnSaveMirror.textContent = tr("save_snapshot");
+      document.getElementById("title-shared-notes").textContent = tr("shared_notes");
+      document.getElementById("title-custom-macros").textContent = tr("custom_macros");
+      document.getElementById("btn-add-macro").textContent = tr("add_macro");
+      document.getElementById("btn-save-notes").textContent = tr("save");
+      document.getElementById("btn-note-qr").textContent = tr("show_qr");
+      document.getElementById("title-trusted-devices").textContent = tr("trusted_devices");
+      document.getElementById("btn-clear-cache").textContent = tr("clear_cache");
+      document.getElementById("qr-modal-title").textContent = tr("show_qr");
+      document.querySelectorAll("[data-file-filter]").forEach((b) => {
+        const f = b.getAttribute("data-file-filter");
+        b.textContent = tr("filter_" + f);
+      });
       btnAutoClip.textContent = (lastState && lastState.autoClipboard) ? tr("auto_clip_on") : tr("auto_clip_off");
       if (!lastState || !lastState.pairedCount) sidebarMetaText.textContent = tr("scan_hint");
       if (!lastState || !lastState.lastClipboard) clipLatest.textContent = tr("no_synced");
@@ -1440,6 +1900,11 @@ export function renderDashboardHtml({
       if (!lastState || !(lastState.recentNotifications && lastState.recentNotifications.length)) overviewActivity.innerHTML = '<p class="empty-line">' + esc(tr("no_activity")) + '</p>';
       btnGuestDrop.textContent = tr("guest_drop");
       btnThemeToggle.textContent = currentTheme === "dark" ? tr("theme_dark") : tr("theme_light");
+      const meta = LANG_LIST.find((l) => l.code === currentLang) || LANG_LIST[0];
+      btnLangPicker.textContent = meta.name + " \u25BE";
+      langPopover.querySelectorAll(".lang-item").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-lang") === currentLang);
+      });
     }
 
     function applyTheme(t) {
@@ -1473,8 +1938,9 @@ export function renderDashboardHtml({
       document.querySelectorAll(".nav-btn").forEach((b) => {
         b.classList.toggle("active", b.getAttribute("data-tab") === tab);
       });
-      ["overview", "photos", "files", "messages"].forEach((t) => {
-        document.getElementById("view-" + t).classList.toggle("hidden", t !== tab);
+      ["overview", "photos", "files", "messages", "mirror", "notes", "devices"].forEach((t) => {
+        const el = document.getElementById("view-" + t);
+        if (el) el.classList.toggle("hidden", t !== tab);
       });
     }
 
@@ -1616,7 +2082,6 @@ export function renderDashboardHtml({
       if (st.theme && st.theme !== currentTheme) applyTheme(st.theme);
       if (st.lang && st.lang !== currentLang) {
         currentLang = st.lang;
-        langSelect.value = currentLang;
         applyTranslations();
       }
 
@@ -1666,9 +2131,28 @@ export function renderDashboardHtml({
       }
 
       // Enable/disable phone actions strictly based on real connection
-      [btnRingPhone, btnLockPhone, btnTakePhoto, btnOpenUrl, btnAttach, btnSendClip].forEach((b) => {
-        b.disabled = !isOnline;
+      [
+        btnRingPhone, btnLockPhone, btnTakePhoto, btnOpenUrl,
+        btnAttach, btnSendClip, btnSendClipImg, btnTorch, btnRinger,
+        btnDialToggle, btnStartMirror, btnStopMirror
+      ].forEach((b) => {
+        if (b) b.disabled = !isOnline;
       });
+
+      // Phone Quick Telemetry
+      if (st.phoneTelemetry && isOnline) {
+        const t = st.phoneTelemetry;
+        currentRinger = t.ringer_mode || "normal";
+        btnTorch.classList.toggle("on", Boolean(t.torch_on));
+        btnRinger.textContent = "Ringer: " + currentRinger.charAt(0).toUpperCase() + currentRinger.slice(1);
+        const parts = [];
+        if (t.free_gb) parts.push(t.free_gb + " GB free");
+        if (t.wifi_ssid) parts.push("Wi-Fi: " + t.wifi_ssid);
+        phoneTelemetryText.textContent = parts.join(" · ");
+      } else {
+        btnTorch.classList.remove("on");
+        phoneTelemetryText.textContent = "";
+      }
 
       // Nav counts (only real counts, hidden when 0)
       const pCount = st.phonePhotosTotal || (st.phonePhotos ? st.phonePhotos.length : 0);
@@ -1730,24 +2214,84 @@ export function renderDashboardHtml({
       renderPhotos(overviewPhotos, photos, 3);
       renderPhotos(fullPhotos, photos, 0);
 
-      // Received files
-      const recFiles = st.receivedFiles || [];
-      if (recFiles.length > 0) {
-        overviewFiles.innerHTML = recFiles
+      // Received files (with search + type filter + Copy Img to Clipboard)
+      renderReceivedFilesList(st.receivedFiles || []);
+
+      // Live Phone Screen Mirror
+      if (st.screenMirrorActive && st.screenMirrorSeq && st.screenMirrorSeq !== lastMirrorSeq) {
+        lastMirrorSeq = st.screenMirrorSeq;
+        mirrorEmpty.classList.add("hidden");
+        mirrorImg.classList.remove("hidden");
+        btnSaveMirror.classList.remove("hidden");
+        mirrorImg.src = "/api/phone-screen.jpg?s=" + st.screenMirrorSeq;
+      } else if (!st.screenMirrorActive) {
+        mirrorImg.classList.add("hidden");
+        btnSaveMirror.classList.add("hidden");
+        mirrorEmpty.classList.remove("hidden");
+      }
+
+      // Shared Notes
+      if (typeof st.sharedNotes === "string" && document.activeElement !== sharedNotesInput) {
+        sharedNotesInput.value = st.sharedNotes;
+      }
+
+      // Custom PC Macros
+      const macros = st.customMacros || [];
+      macrosListEl.innerHTML = macros
+        .map(
+          (m) =>
+            '<div class="macro-card">' +
+            '<div style="min-width:0;overflow:hidden;"><div style="font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(m.label) + '</div>' +
+            '<div style="font-size:11px;color:var(--secondary);">' + esc(m.action) + (m.arg ? " · " + esc(m.arg) : "") + '</div></div>' +
+            '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+            '<button type="button" class="text-link" data-macro-run="' + esc(m.id) + '">Run</button>' +
+            '<button type="button" class="text-link" data-macro-del="' + esc(m.id) + '">&times;</button>' +
+            '</div></div>'
+        )
+        .join("");
+      macrosListEl.querySelectorAll("[data-macro-run]").forEach((b) => {
+        b.addEventListener("click", () => {
+          fetch("/api/macros", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "run", id: b.getAttribute("data-macro-run") }) });
+        });
+      });
+      macrosListEl.querySelectorAll("[data-macro-del]").forEach((b) => {
+        b.addEventListener("click", () => {
+          fetch("/api/macros", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "delete", id: b.getAttribute("data-macro-del") }) });
+        });
+      });
+
+      // Trusted Devices
+      const trusted = st.trustedDevices || [];
+      if (trusted.length === 0) {
+        trustedDevicesList.innerHTML = '<p class="empty-line">Paired devices will appear here.</p>';
+      } else {
+        trustedDevicesList.innerHTML = trusted
           .map(
-            (f) =>
+            (d) =>
               '<div class="file-row">' +
-              '<div class="file-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></div>' +
               '<div class="file-info">' +
-              '<div class="file-name" title="' + esc(f.name) + '">' + esc(f.name) + "</div>" +
-              '<div class="file-meta">' + esc(fmtSize(f.size)) + (f.ts ? " &middot; " + esc(fmtTime(f.ts)) : "") + "</div>" +
-              "</div>" +
-              '<a class="text-link" href="/files/' + encodeURIComponent(f.name) + '" download>Save</a>' +
-              "</div>"
+              '<div class="file-name">' + esc(d.device_name || d.device_id) + '</div>' +
+              '<div class="file-meta">' + (d.last_ip ? esc(d.last_ip) + " · " : "") + esc(fmtTime(d.last_seen)) + '</div>' +
+              '</div>' +
+              '<button type="button" class="text-link" data-dev-rename="' + esc(d.device_id) + '">' + esc(tr("rename")) + '</button>' +
+              '<button type="button" class="text-link" data-dev-revoke="' + esc(d.device_id) + '">' + esc(tr("revoke")) + '</button>' +
+              '</div>'
           )
           .join("");
-      } else {
-        overviewFiles.innerHTML = '<p class="empty-line">No files received yet.</p>';
+        trustedDevicesList.querySelectorAll("[data-dev-rename]").forEach((b) => {
+          b.addEventListener("click", () => {
+            const devId = b.getAttribute("data-dev-rename");
+            const next = window.prompt("New device name:");
+            if (next && next.trim()) {
+              fetch("/api/trusted-devices/rename", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: devId, name: next.trim() }) });
+            }
+          });
+        });
+        trustedDevicesList.querySelectorAll("[data-dev-revoke]").forEach((b) => {
+          b.addEventListener("click", () => {
+            fetch("/api/trusted-devices/revoke", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId: b.getAttribute("data-dev-revoke") }) });
+          });
+        });
       }
 
       // Phone Files browser
@@ -1839,37 +2383,194 @@ export function renderDashboardHtml({
       clipInput.focus();
     });
 
-    // Drag & Drop file onto composer
-    clipForm.addEventListener("dragover", (e) => {
+    function fileMatchesFilter(name) {
+      const q = (filesSearch.value || "").trim().toLowerCase();
+      const lower = String(name || "").toLowerCase();
+      if (q && !lower.includes(q)) return false;
+      if (fileFilter === "images") return /\.(png|jpe?g|webp|gif|bmp|heic)$/.test(lower);
+      if (fileFilter === "docs") return /\.(pdf|docx?|xlsx?|pptx?|txt|md|csv)$/.test(lower);
+      if (fileFilter === "archives") return /\.(zip|rar|7z|tar|gz)$/.test(lower);
+      return true;
+    }
+
+    function renderReceivedFilesList(recFiles) {
+      const filtered = (recFiles || []).filter((f) => fileMatchesFilter(f.name));
+      if (filtered.length > 0) {
+        overviewFiles.innerHTML = filtered
+          .map((f) => {
+            const isImg = /\.(png|jpe?g|bmp|gif)$/i.test(f.name);
+            return (
+              '<div class="file-row">' +
+              '<div class="file-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></div>' +
+              '<div class="file-info">' +
+              '<div class="file-name" title="' + esc(f.name) + '">' + esc(f.name) + "</div>" +
+              '<div class="file-meta">' + esc(fmtSize(f.size)) + (f.ts ? " &middot; " + esc(fmtTime(f.ts)) : "") + "</div>" +
+              "</div>" +
+              (isImg ? '<button type="button" class="text-link" data-copy-img="' + esc(f.name) + '">Copy Img</button>' : "") +
+              '<a class="text-link" href="/files/' + encodeURIComponent(f.name) + '" download>' + esc(tr("save")) + "</a>" +
+              "</div>"
+            );
+          })
+          .join("");
+        overviewFiles.querySelectorAll("[data-copy-img]").forEach((b) => {
+          b.addEventListener("click", () => {
+            fetch("/api/copy-image-to-clipboard", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: b.getAttribute("data-copy-img") }),
+            });
+          });
+        });
+      } else {
+        overviewFiles.innerHTML = '<p class="empty-line">' + esc(tr("no_files")) + "</p>";
+      }
+    }
+
+    // Full-Window Drag & Drop Overlay + Multi-File Transfer with Live Progress & MB/s
+    let dragDepth = 0;
+    window.addEventListener("dragenter", (e) => {
       e.preventDefault();
-      clipForm.classList.add("drag-over");
+      dragDepth += 1;
+      dropOverlay.classList.remove("hidden");
     });
-    clipForm.addEventListener("dragleave", () => clipForm.classList.remove("drag-over"));
-    clipForm.addEventListener("drop", async (e) => {
+    window.addEventListener("dragover", (e) => {
       e.preventDefault();
-      clipForm.classList.remove("drag-over");
-      const f = e.dataTransfer?.files?.[0];
-      if (f) await pushFileToPhone(f);
+    });
+    window.addEventListener("dragleave", (e) => {
+      e.preventDefault();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropOverlay.classList.add("hidden");
+    });
+    window.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.classList.add("hidden");
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) await pushFilesBatch(files);
     });
 
-    async function pushFileToPhone(f) {
+    function uploadSingleWithProgress(f, index, total) {
+      return new Promise((resolve) => {
+        const started = Date.now();
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/push-file");
+        xhr.setRequestHeader("x-file-name", encodeURIComponent(f.name));
+        xhr.upload.onprogress = (ev) => {
+          if (!ev.lengthComputable) return;
+          const pct = Math.round((ev.loaded / Math.max(1, ev.total)) * 100);
+          const sec = Math.max(0.05, (Date.now() - started) / 1000);
+          const mbps = (ev.loaded / (1024 * 1024) / sec).toFixed(1);
+          uploadProgress.classList.remove("hidden");
+          uploadProgressFill.style.width = pct + "%";
+          uploadProgressText.textContent = (total > 1 ? "[" + (index + 1) + "/" + total + "] " : "") + pct + "% · " + mbps + " MB/s";
+        };
+        xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
+        xhr.onerror = () => resolve(false);
+        xhr.send(f);
+      });
+    }
+
+    async function pushFilesBatch(files) {
       btnAttach.textContent = "Sending...";
       try {
-        await fetch("/api/push-file", {
-          method: "POST",
-          headers: { "x-file-name": encodeURIComponent(f.name) },
-          body: f,
-        });
+        for (let i = 0; i < files.length; i++) {
+          await uploadSingleWithProgress(files[i], i, files.length);
+        }
       } finally {
-        btnAttach.textContent = "Attach file";
+        btnAttach.textContent = tr("attach_file");
         fileInput.value = "";
+        setTimeout(() => uploadProgress.classList.add("hidden"), 900);
       }
     }
 
     btnAttach.addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", () => {
-      const f = fileInput.files && fileInput.files[0];
-      if (f) pushFileToPhone(f);
+      const files = Array.from(fileInput.files || []);
+      if (files.length > 0) pushFilesBatch(files);
+    });
+
+    btnSendClipImg.addEventListener("click", async () => {
+      const orig = btnSendClipImg.textContent;
+      btnSendClipImg.textContent = "...";
+      try {
+        const r = await fetch("/api/send-clipboard-image", { method: "POST" });
+        if (!r.ok) btnSendClipImg.textContent = "No image";
+      } finally {
+        setTimeout(() => { btnSendClipImg.textContent = orig; }, 900);
+      }
+    });
+
+    async function openQrModalFor(text) {
+      const clean = String(text || "").trim();
+      if (!clean) return;
+      const resp = await fetch("/api/qr-text?text=" + encodeURIComponent(clean));
+      if (!resp.ok) return;
+      qrModalBox.innerHTML = await resp.text();
+      qrModalPreview.textContent = clean;
+      qrModal.classList.remove("hidden");
+    }
+
+    btnShowQr.addEventListener("click", () => {
+      const txt = clipInput.value.trim() || (lastState && lastState.lastClipboard) || "";
+      openQrModalFor(txt);
+    });
+    document.getElementById("btn-note-qr").addEventListener("click", () => openQrModalFor(sharedNotesInput.value));
+    document.getElementById("btn-close-qr-modal").addEventListener("click", () => qrModal.classList.add("hidden"));
+    qrModal.addEventListener("click", (e) => { if (e.target === qrModal) qrModal.classList.add("hidden"); });
+
+    filesSearch.addEventListener("input", () => renderReceivedFilesList(lastState ? lastState.receivedFiles : []));
+    document.querySelectorAll("[data-file-filter]").forEach((b) => {
+      b.addEventListener("click", () => {
+        fileFilter = b.getAttribute("data-file-filter") || "all";
+        document.querySelectorAll("[data-file-filter]").forEach((x) => x.classList.toggle("active", x === b));
+        renderReceivedFilesList(lastState ? lastState.receivedFiles : []);
+      });
+    });
+
+    btnTorch.addEventListener("click", () => {
+      fetch("/api/phone-control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "torch_toggle", value: "" }) });
+    });
+    btnRinger.addEventListener("click", () => {
+      const next = currentRinger === "normal" ? "vibrate" : currentRinger === "vibrate" ? "silent" : "normal";
+      fetch("/api/phone-control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "ringer_mode", value: next }) });
+    });
+    btnDialToggle.addEventListener("click", () => {
+      openUrlBar.classList.add("hidden");
+      cloudBar.classList.add("hidden");
+      dialBar.classList.toggle("hidden");
+      if (!dialBar.classList.contains("hidden")) dialInput.focus();
+    });
+    document.getElementById("btn-close-dial").addEventListener("click", () => dialBar.classList.add("hidden"));
+    document.getElementById("btn-send-dial").addEventListener("click", async () => {
+      const num = dialInput.value.trim();
+      if (!num) return;
+      await fetch("/api/phone-control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "dial", value: num }) });
+      dialInput.value = "";
+      dialBar.classList.add("hidden");
+    });
+
+    btnStartMirror.addEventListener("click", () => {
+      fetch("/api/screen-mirror", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start" }) });
+    });
+    btnStopMirror.addEventListener("click", () => {
+      fetch("/api/screen-mirror", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) });
+    });
+
+    document.getElementById("btn-save-notes").addEventListener("click", () => {
+      fetch("/api/notes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: sharedNotesInput.value }) });
+    });
+    document.getElementById("macro-add-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const label = document.getElementById("macro-label").value.trim();
+      const action = document.getElementById("macro-action").value;
+      const arg = document.getElementById("macro-arg").value.trim();
+      if (!label) return;
+      await fetch("/api/macros", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "add", label, action, arg }) });
+      document.getElementById("macro-label").value = "";
+      document.getElementById("macro-arg").value = "";
+    });
+    document.getElementById("btn-clear-cache").addEventListener("click", () => {
+      fetch("/api/clear-sent-cache", { method: "POST" });
     });
 
     btnCopyLatest.addEventListener("click", () => {
@@ -1963,14 +2664,26 @@ export function renderDashboardHtml({
       });
     });
 
-    langSelect.addEventListener("change", () => {
-      currentLang = langSelect.value;
+    // Custom upward 25-language popover (never closes on SSE updates!)
+    btnLangPicker.addEventListener("click", (e) => {
+      e.stopPropagation();
+      langPopover.classList.toggle("hidden");
+    });
+    langPopover.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const btn = e.target.closest ? e.target.closest("[data-lang]") : null;
+      if (!btn) return;
+      currentLang = btn.getAttribute("data-lang");
+      langPopover.classList.add("hidden");
       applyTranslations();
       fetch("/api/prefs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ lang: currentLang }),
       });
+    });
+    document.addEventListener("click", () => {
+      langPopover.classList.add("hidden");
     });
 
     deviceSelect.addEventListener("change", () => {

@@ -38,11 +38,18 @@ import {
   stopInputHelper,
   listAudioSessions,
   setAppAudioVolume,
+  getMasterAudio,
+  setMasterAudio,
+  getNowPlayingMedia,
+  getExtendedSystemStats,
+  readClipboardImagePng,
+  writeClipboardImage,
+  runSafePcMacro,
 } from "./win_bridge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const PROTOCOL_REV = 4;
+const PROTOCOL_REV = 5;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_CLOUD_FILE_BYTES = 1.4 * 1024 * 1024;
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
@@ -293,6 +300,14 @@ function generatePin(digits = 6) {
   return String(crypto.randomInt(min, max));
 }
 
+const DEFAULT_MACROS = [
+  { id: "m-vscode", label: "Open VS Code", action: "open_app", arg: "vscode" },
+  { id: "m-term", label: "Open Terminal", action: "open_app", arg: "terminal" },
+  { id: "m-shot", label: "Screenshot to Phone", action: "screenshot_to_phone", arg: "" },
+  { id: "m-mute", label: "Toggle PC Mute", action: "mute_master", arg: "" },
+  { id: "m-lock", label: "Lock PC", action: "lock_pc", arg: "" },
+];
+
 function loadOrCreateConfig(configPath, envRelayUrl) {
   let saved = {};
   if (configPath && fs.existsSync(configPath)) {
@@ -310,6 +325,12 @@ function loadOrCreateConfig(configPath, envRelayUrl) {
     autoOtp: saved.autoOtp !== false,
     theme: saved.theme === "dark" ? "dark" : "light",
     lang: isSupportedLanguage(saved.lang) ? saved.lang : "en",
+    sharedNotes: typeof saved.sharedNotes === "string" ? saved.sharedNotes.slice(0, 65536) : "",
+    trustedDevices: Array.isArray(saved.trustedDevices) ? saved.trustedDevices.slice(0, 30) : [],
+    customMacros:
+      Array.isArray(saved.customMacros) && saved.customMacros.length > 0
+        ? saved.customMacros.slice(0, 24)
+        : DEFAULT_MACROS.map((m) => ({ ...m })),
   };
   if (configPath) {
     try {
@@ -428,6 +449,7 @@ export function createMintuConnectHost(options = {}) {
   let clipPollTimer = null;
   let lastPolledWinClip = "";
   let lowBatteryAlertSent = false;
+  let latestMirrorJpeg = null;
 
   const state = {
     pairedDevices: new Map(), // deviceId -> { device_id, device_name, platform, transport, battery_percent, is_charging, pairedAt }
@@ -442,10 +464,66 @@ export function createMintuConnectHost(options = {}) {
     phoneFilesDir: "Download",
     phoneFiles: [],
     phoneFilesTotal: 0,
+    phoneTelemetry: null,
+    screenMirrorActive: false,
+    screenMirrorSeq: 0,
     lastHeartbeat: null,
     lastMediaAction: null,
     isRingingPc: false,
   };
+
+  function upsertTrustedDevice(devId, devName, ipStr) {
+    const now = Date.now();
+    const idx = cfg.trustedDevices.findIndex((d) => d.device_id === devId);
+    if (idx >= 0) {
+      cfg.trustedDevices[idx] = {
+        ...cfg.trustedDevices[idx],
+        device_name: cfg.trustedDevices[idx].custom_name || devName,
+        last_seen: now,
+        last_ip: ipStr || cfg.trustedDevices[idx].last_ip || "",
+      };
+    } else {
+      cfg.trustedDevices.unshift({
+        device_id: devId,
+        device_name: devName,
+        custom_name: "",
+        first_seen: now,
+        last_seen: now,
+        last_ip: ipStr || "",
+      });
+      if (cfg.trustedDevices.length > 30) cfg.trustedDevices.length = 30;
+    }
+    saveConfig();
+  }
+
+  function pushBufferToActivePhone(rawName, buf, label = "Sent File") {
+    const id = crypto.randomUUID();
+    const { safeName } = resolveSafeChild(sentDir, rawName);
+    const { fullPath } = resolveSafeChild(sentDir, `${id}-${safeName}`);
+    fs.writeFileSync(fullPath, buf);
+    const item = { id, name: safeName, size: buf.length, fullPath, ts: Date.now() };
+    sentFiles.set(id, item);
+    state.sentFilesList.unshift({ id, name: safeName, size: buf.length, ts: item.ts });
+    if (state.sentFilesList.length > 40) state.sentFilesList.length = 40;
+
+    const target = getActivePeer();
+    if (target) {
+      if (target.meta.transport === "CLOUD") {
+        if (buf.length <= MAX_CLOUD_FILE_BYTES) {
+          sendToPeer(target.peer, "cloud_file_drop", {
+            name: safeName,
+            size: buf.length,
+            data_b64: buf.toString("base64"),
+          });
+        }
+      } else {
+        sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, ts: item.ts });
+      }
+    }
+    addActivity(label, safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
+    pushSse();
+    return { id, name: safeName, size: buf.length };
+  }
 
   function saveConfig() {
     if (!configPath) return;
@@ -573,13 +651,19 @@ export function createMintuConnectHost(options = {}) {
             is_charging: Boolean(activeDev.is_charging),
           }
         : null,
-      receivedFiles: state.receivedFiles.slice(0, 30),
-      sentFiles: state.sentFilesList.slice(0, 25),
+      receivedFiles: state.receivedFiles.slice(0, 40),
+      sentFiles: state.sentFilesList.slice(0, 40),
       phonePhotos: state.phonePhotos.slice(0, 24),
       phonePhotosTotal: state.phonePhotosTotal,
       phoneFilesDir: state.phoneFilesDir,
       phoneFiles: state.phoneFiles.slice(0, 80),
       phoneFilesTotal: state.phoneFilesTotal,
+      phoneTelemetry: state.phoneTelemetry,
+      screenMirrorActive: state.screenMirrorActive,
+      screenMirrorSeq: state.screenMirrorSeq,
+      sharedNotes: cfg.sharedNotes,
+      customMacros: cfg.customMacros,
+      trustedDevices: cfg.trustedDevices,
       recentNotifications: state.recentNotifications.slice(0, 40),
       unreadMessages,
       isRingingPc: state.isRingingPc,
@@ -739,6 +823,7 @@ export function createMintuConnectHost(options = {}) {
         pairedAt: Date.now(),
       });
       activeDeviceId = devId;
+      upsertTrustedDevice(devId, devName, remoteIp);
 
       const netInfo = getLanNetworkInfo();
       addActivity("Pairing", `${devName} connected (${transport})`);
@@ -748,6 +833,8 @@ export function createMintuConnectHost(options = {}) {
         host_name: hostName,
         mac_address: netInfo.macAddress,
         pc_stats: getSystemStats(),
+        shared_notes: cfg.sharedNotes,
+        macros: cfg.customMacros,
         cloud: {
           relay_url: cfg.relayUrl,
           room_id: cfg.roomId,
@@ -756,6 +843,7 @@ export function createMintuConnectHost(options = {}) {
       });
       sendToPeer(peer, "photos_list_req", { limit: 18 });
       sendToPeer(peer, "phone_ls_req", { dir: state.phoneFilesDir });
+      sendToPeer(peer, "phone_telemetry_req", {});
       pushSse();
       return;
     }
@@ -1045,7 +1133,101 @@ export function createMintuConnectHost(options = {}) {
     }
 
     if (type === "pc_stats_req") {
-      sendToPeer(peer, "pc_stats", getSystemStats());
+      const stats = enableSystemBridge ? await getExtendedSystemStats() : getSystemStats();
+      sendToPeer(peer, "pc_stats", stats);
+      return;
+    }
+
+    if (type === "media_info_req") {
+      const [media, master] = enableSystemBridge
+        ? await Promise.all([getNowPlayingMedia(), getMasterAudio()])
+        : [{ title: "", artist: "", app: "", playing: false }, { volume: 50, muted: false }];
+      sendToPeer(peer, "media_info", { ...media, master_volume: master.volume, master_muted: master.muted });
+      return;
+    }
+
+    if (type === "master_audio_set") {
+      const ok = enableSystemBridge ? await setMasterAudio(payload.volume, payload.muted) : true;
+      const master = enableSystemBridge ? await getMasterAudio() : { volume: Number(payload.volume ?? 50), muted: Boolean(payload.muted) };
+      sendToPeer(peer, "master_audio_ack", { ok, volume: master.volume, muted: master.muted });
+      return;
+    }
+
+    if (type === "screenshot_to_phone") {
+      const jpgB64 = enableSystemBridge ? await capturePcScreenJpeg(1440, 82) : null;
+      if (jpgB64) {
+        const buf = Buffer.from(jpgB64, "base64");
+        pushBufferToActivePhone(`PC_Screenshot_${Date.now()}.jpg`, buf, "PC Screenshot");
+      }
+      sendToPeer(peer, "screenshot_ack", { ok: Boolean(jpgB64 || !enableSystemBridge) });
+      return;
+    }
+
+    if (type === "notes_sync") {
+      cfg.sharedNotes = String(payload.text || "").slice(0, 65536);
+      saveConfig();
+      sendToPeer(peer, "notes_ack", { ok: true, length: cfg.sharedNotes.length });
+      pushSse();
+      return;
+    }
+
+    if (type === "macros_req") {
+      sendToPeer(peer, "macros_list", { items: cfg.customMacros });
+      return;
+    }
+
+    if (type === "run_macro") {
+      const id = String(payload.id || "");
+      const macro = cfg.customMacros.find((m) => m.id === id);
+      let ok = false;
+      if (macro) {
+        if (macro.action === "screenshot_to_phone") {
+          const jpgB64 = enableSystemBridge ? await capturePcScreenJpeg(1440, 82) : null;
+          if (jpgB64) {
+            pushBufferToActivePhone(`PC_Screenshot_${Date.now()}.jpg`, Buffer.from(jpgB64, "base64"), "Macro Screenshot");
+            ok = true;
+          } else {
+            ok = !enableSystemBridge;
+          }
+        } else {
+          ok = enableSystemBridge ? await runSafePcMacro(macro) : true;
+        }
+        addActivity("Macro", `Executed: ${macro.label}`, "", { kind: "remote" });
+        pushSse();
+      }
+      sendToPeer(peer, "macro_ack", { id, ok, label: macro?.label || "" });
+      return;
+    }
+
+    if (type === "screen_frame") {
+      const jpgB64 = typeof payload.jpg_b64 === "string" ? payload.jpg_b64 : "";
+      if (jpgB64 && jpgB64.length < 900000) {
+        latestMirrorJpeg = Buffer.from(jpgB64, "base64");
+        state.screenMirrorActive = true;
+        state.screenMirrorSeq += 1;
+        pushSse();
+      }
+      return;
+    }
+
+    if (type === "screen_mirror_stopped") {
+      state.screenMirrorActive = false;
+      latestMirrorJpeg = null;
+      pushSse();
+      return;
+    }
+
+    if (type === "phone_telemetry") {
+      state.phoneTelemetry = {
+        free_gb: Number(payload.free_gb ?? 0),
+        total_gb: Number(payload.total_gb ?? 0),
+        wifi_ssid: String(payload.wifi_ssid || "").slice(0, 64),
+        torch_on: Boolean(payload.torch_on),
+        ringer_mode: String(payload.ringer_mode || "normal").slice(0, 16),
+        media_vol: Number(payload.media_vol ?? 50),
+        ts: Date.now(),
+      };
+      pushSse();
       return;
     }
 
@@ -1773,37 +1955,257 @@ export function createMintuConnectHost(options = {}) {
       return;
     }
 
+    if (req.method === "GET" && urlPath === "/api/phone-screen.jpg") {
+      if (!latestMirrorJpeg) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("No screen frame");
+        return;
+      }
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": "image/jpeg",
+        "Cache-Control": "no-store",
+        "Content-Length": String(latestMirrorJpeg.length),
+      });
+      res.end(latestMirrorJpeg);
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/api/qr-text") {
+      const fullUrl = new URL(req.url || "/", `http://127.0.0.1:${httpPort}`);
+      const text = String(fullUrl.searchParams.get("text") || "").trim().slice(0, 2048);
+      if (!text) {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Empty text");
+        return;
+      }
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "image/svg+xml", "Cache-Control": "no-store" });
+      res.end(generateQrSvg(text));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/send-current-clipboard") {
+      const text = enableSystemBridge ? (await readSystemClipboard()).trim().slice(0, 65536) : "";
+      if (text) {
+        pushClipboardHistory(text, hostName);
+        sendToActiveOrAll("clipboard_sync", { text, source_device: hostName }, false);
+        addActivity("Hotkey Clipboard", "Sent PC clipboard to phone", text.slice(0, 80), { kind: "clipboard" });
+        if (enableSystemBridge) showWindowsToast("Kairo", "Sent to Phone", text.slice(0, 90));
+        pushSse();
+      }
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: Boolean(text), length: text.length }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/send-clipboard-image") {
+      const pngBuf = enableSystemBridge ? await readClipboardImagePng() : null;
+      if (!pngBuf || pngBuf.length === 0) {
+        res.writeHead(404, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "No image found in Windows clipboard" }));
+        return;
+      }
+      const resFile = pushBufferToActivePhone(`Clipboard_${Date.now()}.png`, pngBuf, "Clipboard Image");
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, ...resFile }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/copy-image-to-clipboard") {
+      try {
+        const body = await readJson();
+        const { fullPath } = resolveSafeChild(dropDir, String(body.name || ""));
+        const ok = enableSystemBridge ? await writeClipboardImage(fullPath) : true;
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Invalid file");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/screen-mirror") {
+      try {
+        const body = await readJson();
+        const action = body.action === "stop" ? "stop" : "start";
+        if (action === "stop") {
+          state.screenMirrorActive = false;
+          latestMirrorJpeg = null;
+        }
+        sendToActiveOrAll("screen_mirror_cmd", { action }, false);
+        addActivity("Screen Mirror", action === "start" ? "Requested live phone screen" : "Stopped phone mirror");
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, action }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/notes") {
+      try {
+        const body = await readJson();
+        cfg.sharedNotes = String(body.text || "").slice(0, 65536);
+        saveConfig();
+        sendToActiveOrAll("notes_sync", { text: cfg.sharedNotes }, false);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, length: cfg.sharedNotes.length }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/macros") {
+      try {
+        const body = await readJson();
+        const mode = String(body.mode || "");
+        const allowedActions = new Set(["open_app", "open_url", "media_key", "lock_pc", "turn_off_screen", "mute_master", "set_volume", "screenshot_to_phone"]);
+        if (mode === "add") {
+          const label = String(body.label || "").trim().slice(0, 48);
+          const action = String(body.action || "").trim();
+          const arg = String(body.arg || "").trim().slice(0, 260);
+          if (label && allowedActions.has(action)) {
+            cfg.customMacros.push({ id: "m-" + crypto.randomBytes(4).toString("hex"), label, action, arg });
+            if (cfg.customMacros.length > 24) cfg.customMacros.length = 24;
+            saveConfig();
+            sendToActiveOrAll("macros_list", { items: cfg.customMacros }, true);
+            pushSse();
+          }
+        } else if (mode === "delete") {
+          const id = String(body.id || "");
+          cfg.customMacros = cfg.customMacros.filter((m) => m.id !== id);
+          saveConfig();
+          sendToActiveOrAll("macros_list", { items: cfg.customMacros }, true);
+          pushSse();
+        } else if (mode === "run") {
+          const macro = cfg.customMacros.find((m) => m.id === String(body.id || ""));
+          if (macro) {
+            if (macro.action === "screenshot_to_phone") {
+              const jpgB64 = enableSystemBridge ? await capturePcScreenJpeg(1440, 82) : null;
+              if (jpgB64) pushBufferToActivePhone(`PC_Screenshot_${Date.now()}.jpg`, Buffer.from(jpgB64, "base64"), "Macro Screenshot");
+            } else if (enableSystemBridge) {
+              await runSafePcMacro(macro);
+            }
+            addActivity("Macro", `Executed: ${macro.label}`, "", { kind: "remote" });
+            pushSse();
+          }
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, items: cfg.customMacros }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/phone-control") {
+      try {
+        const body = await readJson();
+        const action = String(body.action || "").trim();
+        const value = String(body.value ?? "").trim().slice(0, 80);
+        const allowed = new Set(["torch_toggle", "ringer_mode", "volume_set", "dial"]);
+        if (!allowed.has(action)) {
+          res.writeHead(400, SECURITY_HEADERS);
+          res.end("Invalid action");
+          return;
+        }
+        sendToActiveOrAll("phone_control", { action, value }, false);
+        addActivity("Phone Control", action === "dial" ? `Dial ${value}` : `Control: ${action}`, value);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/trusted-devices/rename") {
+      try {
+        const body = await readJson();
+        const devId = String(body.deviceId || "");
+        const customName = String(body.name || "").trim().slice(0, 48);
+        const entry = cfg.trustedDevices.find((d) => d.device_id === devId);
+        if (entry && customName) {
+          entry.custom_name = customName;
+          entry.device_name = customName;
+          const live = state.pairedDevices.get(devId);
+          if (live) live.device_name = customName;
+          saveConfig();
+          pushSse();
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, trustedDevices: cfg.trustedDevices }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/trusted-devices/revoke") {
+      try {
+        const body = await readJson();
+        const devId = String(body.deviceId || "");
+        cfg.trustedDevices = cfg.trustedDevices.filter((d) => d.device_id !== devId);
+        saveConfig();
+        for (const [peer, meta] of authenticatedSockets.entries()) {
+          if (meta.deviceId === devId) {
+            if (meta.token) activeTokens.delete(meta.token);
+            authenticatedSockets.delete(peer);
+            if (peer !== cloudPeerId) {
+              try {
+                peer.end();
+              } catch {}
+            }
+          }
+        }
+        state.pairedDevices.delete(devId);
+        if (activeDeviceId === devId) ensureActiveDeviceId();
+        addActivity("Security", "Device revoked from Trusted Devices", devId.slice(0, 24));
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, trustedDevices: cfg.trustedDevices }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/clear-sent-cache") {
+      try {
+        for (const entry of fs.readdirSync(sentDir)) {
+          fs.rmSync(path.join(sentDir, entry), { force: true });
+        }
+        sentFiles.clear();
+        state.sentFilesList = [];
+        addActivity("Storage", "Cleared temporary sent cache");
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(500, SECURITY_HEADERS);
+        res.end("Failed");
+      }
+      return;
+    }
+
     if (req.method === "POST" && urlPath === "/api/push-file") {
       try {
         const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `pc-file-${Date.now()}.bin`));
-        const id = crypto.randomUUID();
-        const { safeName } = resolveSafeChild(sentDir, rawName);
-        const { fullPath } = resolveSafeChild(sentDir, `${id}-${safeName}`);
         const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
-        fs.writeFileSync(fullPath, buf);
-        const item = { id, name: safeName, size: buf.length, fullPath, ts: Date.now() };
-        sentFiles.set(id, item);
-        state.sentFilesList.unshift({ id, name: safeName, size: buf.length, ts: item.ts });
-        if (state.sentFilesList.length > 25) state.sentFilesList.length = 25;
-
-        const target = getActivePeer();
-        if (target) {
-          if (target.meta.transport === "CLOUD") {
-            if (buf.length <= MAX_CLOUD_FILE_BYTES) {
-              sendToPeer(target.peer, "cloud_file_drop", {
-                name: safeName,
-                size: buf.length,
-                data_b64: buf.toString("base64"),
-              });
-            }
-          } else {
-            sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, ts: item.ts });
-          }
-        }
-        addActivity("Sent File", safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
-        pushSse();
+        const resFile = pushBufferToActivePhone(rawName, buf, "Sent File");
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, id, name: safeName, size: buf.length }));
+        res.end(JSON.stringify({ ok: true, ...resFile }));
       } catch (err) {
         const code = err?.statusCode || 400;
         res.writeHead(code, { ...SECURITY_HEADERS, "Content-Type": "application/json" });

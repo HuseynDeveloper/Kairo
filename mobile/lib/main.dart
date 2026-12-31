@@ -302,6 +302,12 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   String _savedMacAddress = '';
   List<Map<String, dynamic>> _audioSessions = [];
   List<Map<String, dynamic>> _macros = [];
+  List<Map<String, dynamic>> _snippets = [];
+  List<Map<String, dynamic>> _pcWindows = [];
+  bool _vaultMode = false;
+  bool _focusMode = false;
+  Timer? _vaultWipeTimer;
+  String? _pendingQuickAction;
   Map<String, dynamic> _nowPlaying = const {'title': '', 'artist': '', 'app': '', 'playing': false};
   double _masterVolume = 60;
   bool _masterMuted = false;
@@ -376,6 +382,32 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     _refreshDeviceInfo();
     _loadSavedPc();
     _checkPendingShareIntent();
+    _checkPendingQuickAction();
+  }
+
+  Future<void> _checkPendingQuickAction() async {
+    try {
+      final act = await _nativeChannel.invokeMethod<String>('takePendingQuickAction');
+      if (act != null && act.isNotEmpty) {
+        await _executeQuickTileAction(act);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _executeQuickTileAction(String action) async {
+    if (!_paired) {
+      _pendingQuickAction = action;
+      return;
+    }
+    if (action == 'lock_pc') {
+      await _send('lock_pc', {});
+      _addActivity('Quick Tile', 'PC locked', snack: true);
+    } else if (action == 'open_touchpad') {
+      if (mounted) {
+        setState(() => _connectedTab = 1);
+        _openFullScreenTrackpad();
+      }
+    }
   }
 
   Future<void> _checkPendingShareIntent() async {
@@ -532,8 +564,28 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             _micSending = false;
           }
         }
+      } else if (call.method == 'onQuickTileAction') {
+        final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+        final act = (args['action'] as String?) ?? '';
+        if (act.isNotEmpty) await _executeQuickTileAction(act);
       }
     });
+  }
+
+  Future<void> _connectViaUsbCable() async {
+    if (_connecting) return;
+    final seen = <String>{};
+    await _probeUsbLocalhost(seen);
+    final usbHost = _discoveredHosts.where((h) => h.lanIp == '127.0.0.1').firstOrNull;
+    if (usbHost != null && usbHost.pin != null && usbHost.pin!.length == 6) {
+      _hostCtrl.text = '127.0.0.1';
+      _portCtrl.text = usbHost.wsPort.toString();
+      _httpPortCtrl.text = usbHost.httpPort.toString();
+      _pinDigits = usbHost.pin!;
+      await _connectWithHostAndPin('127.0.0.1', usbHost.wsPort, usbHost.pin!);
+    } else {
+      _addActivity('USB Mode unavailable', 'Connect USB cable & tap USB: Standby on Kairo PC', snack: true, isError: true);
+    }
   }
 
   Future<void> _sendWakeOnLan() async {
@@ -1021,6 +1073,15 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 .map((m) => m.cast<String, dynamic>())
                 .toList();
           }
+          if (payload['snippets'] is List) {
+            _snippets = (payload['snippets'] as List)
+                .whereType<Map>()
+                .map((m) => m.cast<String, dynamic>())
+                .toList();
+          }
+          if (payload['focus_mode'] is bool) {
+            _focusMode = payload['focus_mode'] as bool;
+          }
           if (ok && cloud != null) {
             _cloudRelayUrl = (cloud['relay_url'] as String?) ?? _cloudRelayUrl;
             _cloudRoomId = (cloud['room_id'] as String?) ?? _cloudRoomId;
@@ -1051,6 +1112,11 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           _pendingShare = null;
           unawaited(_handleSharedPayload(queued));
         }
+        if (_pendingQuickAction != null) {
+          final qa = _pendingQuickAction!;
+          _pendingQuickAction = null;
+          unawaited(_executeQuickTileAction(qa));
+        }
       } else {
         _addActivity('Pairing failed', '${payload['error']}', snack: true, isError: true);
       }
@@ -1080,10 +1146,31 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       _addActivity('Cloud E2E updated', _cloudRelayUrl.isNotEmpty ? 'Remote access ready' : 'Disabled');
     } else if (type == 'clipboard_sync') {
       final txt = (payload['text'] as String?) ?? '';
+      final eph = (payload['ephemeral_sec'] as num?)?.toInt() ?? 0;
       if (txt.isNotEmpty) {
         await Clipboard.setData(ClipboardData(text: txt));
-        _addActivity('Copied from PC', txt, snack: true);
+        if (eph > 0) {
+          _vaultWipeTimer?.cancel();
+          _vaultWipeTimer = Timer(Duration(seconds: eph), () {
+            Clipboard.setData(const ClipboardData(text: ''));
+          });
+          _addActivity('Vault Secret Copied', 'Auto-wipes from clipboard in ${eph}s', snack: true);
+        } else {
+          _addActivity('Copied from PC', txt, snack: true);
+        }
       }
+    } else if (type == 'snippets_list') {
+      final raw = (payload['items'] as List?) ?? [];
+      if (mounted) {
+        setState(() => _snippets = raw.whereType<Map>().map((m) => m.cast<String, dynamic>()).toList());
+      }
+    } else if (type == 'pc_windows') {
+      final raw = (payload['items'] as List?) ?? [];
+      if (mounted) {
+        setState(() => _pcWindows = raw.whereType<Map>().map((m) => m.cast<String, dynamic>()).toList());
+      }
+    } else if (type == 'focus_mode_sync') {
+      if (mounted) setState(() => _focusMode = payload['enabled'] == true);
     } else if (type == 'open_url') {
       final url = (payload['url'] as String?) ?? '';
       if (url.isNotEmpty) {
@@ -1514,6 +1601,9 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     if (forceOpenUrl && (text.startsWith('http://') || text.startsWith('https://'))) {
       await _send('open_url', {'url': text});
       _addActivity('Opened link on PC', text, snack: true);
+    } else if (_vaultMode) {
+      await _send('clipboard_sync', {'text': text, 'ephemeral_sec': 30, 'source_device': _deviceModel});
+      _addActivity('Vault Secret Sent (30s)', 'Auto-wipes from PC clipboard in 30s', snack: true);
     } else {
       await _send('clipboard_sync', {'text': text, 'source_device': _deviceModel});
       _addActivity('Sent to PC', text, snack: true);
@@ -1572,6 +1662,10 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 children: [
                   Text('Kairo', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kAccent)),
                   const Spacer(),
+                  TextButton(
+                    onPressed: _connecting ? null : _connectViaUsbCable,
+                    child: Text('USB Mode'),
+                  ),
                   if (_savedMacAddress.isNotEmpty)
                     TextButton(
                       onPressed: _sendWakeOnLan,
@@ -2007,6 +2101,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             } else if (i == 3) {
               unawaited(_send('pc_stats_req', {}));
               unawaited(_send('macros_req', {}));
+              unawaited(_send('pc_windows_req', {}));
             }
           },
           destinations: [
@@ -2027,7 +2122,17 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        Text(_t('send_to_pc'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+        Row(
+          children: [
+            Expanded(child: Text(_t('send_to_pc'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            FilterChip(
+              label: Text(_vaultMode ? 'Vault 30s: On' : 'Vault 30s', style: TextStyle(fontSize: 11.5)),
+              selected: _vaultMode,
+              onSelected: (v) => setState(() => _vaultMode = v),
+              visualDensity: VisualDensity.compact,
+            ),
+          ],
+        ),
         SizedBox(height: 8),
         Container(
           padding: const EdgeInsets.fromLTRB(12, 4, 5, 4),
@@ -2103,6 +2208,32 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           title: _t('scan_ocr'),
           onTap: () => _nativeChannel.invokeMethod('scanTextOcrForPc'),
         ),
+        if (_snippets.isNotEmpty) ...[
+          SizedBox(height: 16),
+          Text('Quick Snippets', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+          SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: _snippets
+                .map(
+                  (s) => ActionChip(
+                    avatar: Icon(Icons.flash_on_rounded, size: 15, color: kAccent),
+                    label: Text('${s['label'] ?? 'Snippet'}', style: TextStyle(fontSize: 12.5, color: kText)),
+                    backgroundColor: kSurface,
+                    side: BorderSide(color: kLine),
+                    onPressed: () {
+                      final txt = (s['text'] as String?) ?? '';
+                      if (txt.isNotEmpty) {
+                        _send('clipboard_sync', {'text': txt, 'source_device': _deviceModel});
+                        _addActivity('Snippet Sent', '${s['label']}', snack: true);
+                      }
+                    },
+                  ),
+                )
+                .toList(),
+          ),
+        ],
         SizedBox(height: 18),
         Row(
           children: [
@@ -2517,10 +2648,31 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           ),
         SizedBox(height: 18),
 
-        // CUSTOM PC MACROS
+        // CUSTOM PC MACROS + STREAM DECK MODE
+        Row(
+          children: [
+            Expanded(child: Text(_t('pc_macros'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            TextButton.icon(
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => _StreamDeckPage(
+                      palette: _p,
+                      macros: _macros,
+                      focusMode: _focusMode,
+                      onRunMacro: (id) => _send('run_macro', {'id': id}),
+                      onSend: _send,
+                    ),
+                  ),
+                );
+              },
+              icon: Icon(Icons.grid_view_rounded, size: 16),
+              label: Text('Stream Deck'),
+            ),
+          ],
+        ),
         if (_macros.isNotEmpty) ...[
-          Text(_t('pc_macros'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
-          SizedBox(height: 8),
+          SizedBox(height: 6),
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -2536,8 +2688,86 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 )
                 .toList(),
           ),
-          SizedBox(height: 18),
         ],
+        SizedBox(height: 16),
+
+        // FOCUS / DND SYNC
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Row(
+            children: [
+              Icon(Icons.do_not_disturb_on_outlined, size: 19, color: _focusMode ? kAccent : kSecondary),
+              SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Focus Mode (Mute PC Popups)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: kText)),
+                    Text('Silence phone toast alerts during games or slides', style: TextStyle(fontSize: 11.5, color: kSecondary)),
+                  ],
+                ),
+              ),
+              Switch(
+                value: _focusMode,
+                activeThumbColor: kAccent,
+                onChanged: (v) {
+                  setState(() => _focusMode = v);
+                  _send('focus_mode_set', {'enabled': v});
+                },
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 14),
+
+        // LIVE PC WINDOW / APP SWITCHER
+        Row(
+          children: [
+            Expanded(child: Text('Open PC Windows', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            TextButton(onPressed: () => _send('pc_windows_req', {}), child: Text('Refresh')),
+          ],
+        ),
+        if (_pcWindows.isEmpty)
+          Text('Tap Refresh to view and switch open windows on $_hostName.', style: TextStyle(fontSize: 12.5, color: kSecondary))
+        else
+          for (final w in _pcWindows.take(12))
+            Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('${w['title'] ?? ''}', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: kText), overflow: TextOverflow.ellipsis),
+                        Text('${w['name'] ?? ''}', style: TextStyle(fontSize: 11, color: kSecondary)),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _send('pc_window_action', {'pid': w['pid'], 'action': 'focus'}),
+                    style: TextButton.styleFrom(minimumSize: Size(44, 32), padding: EdgeInsets.symmetric(horizontal: 6)),
+                    child: Text('Focus', style: TextStyle(fontSize: 12)),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.minimize_rounded, size: 17, color: kSecondary),
+                    onPressed: () => _send('pc_window_action', {'pid': w['pid'], 'action': 'minimize'}),
+                    constraints: BoxConstraints(minWidth: 32, minHeight: 32),
+                    padding: EdgeInsets.zero,
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, size: 17, color: kDanger),
+                    onPressed: () => _send('pc_window_action', {'pid': w['pid'], 'action': 'close'}),
+                    constraints: BoxConstraints(minWidth: 32, minHeight: 32),
+                    padding: EdgeInsets.zero,
+                  ),
+                ],
+              ),
+            ),
+        SizedBox(height: 16),
 
         // ANYDESK-STYLE LIVE REMOTE DESKTOP (PHONE -> PC)
         Container(
@@ -3649,7 +3879,39 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
             ),
             Container(
               color: p.surface,
-              padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+              padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final item in const [
+                      ('Alt+Tab', 'alt+tab'),
+                      ('Win', 'win'),
+                      ('Win+D', 'win+d'),
+                      ('Ctrl+C', 'ctrl+c'),
+                      ('Ctrl+V', 'ctrl+v'),
+                      ('Ctrl+Z', 'ctrl+z'),
+                      ('Esc', 'esc'),
+                      ('F5', 'f5'),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: OutlinedButton(
+                          onPressed: () => widget.onSend('key_combo', {'combo': item.$2}),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: Size(44, 30),
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          ),
+                          child: Text(item.$1, style: TextStyle(fontSize: 11.5)),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            Container(
+              color: p.surface,
+              padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
               child: Row(
                 children: [
                   Expanded(
@@ -3675,6 +3937,93 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
                   ),
                 ],
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _StreamDeckPage extends StatelessWidget {
+  final MintuPalette palette;
+  final List<Map<String, dynamic>> macros;
+  final bool focusMode;
+  final void Function(String id) onRunMacro;
+  final Future<void> Function(String type, Map<String, dynamic> payload) onSend;
+
+  const _StreamDeckPage({
+    required this.palette,
+    required this.macros,
+    required this.focusMode,
+    required this.onRunMacro,
+    required this.onSend,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    final builtIns = <(String, IconData, VoidCallback)>[
+      ('Play / Pause', Icons.play_arrow_rounded, () => onSend('media_control', {'action': 'play_pause'})),
+      ('Mute PC', Icons.volume_off_outlined, () => onSend('media_control', {'action': 'mute'})),
+      ('Screenshot', Icons.screenshot_monitor_outlined, () => onSend('screenshot_to_phone', {})),
+      ('Lock PC', Icons.lock_outline_rounded, () => onSend('lock_pc', {})),
+      ('Screen Off', Icons.monitor_outlined, () => onSend('quick_action', {'action': 'screen_off'})),
+      ('Find PC', Icons.notifications_active_outlined, () => onSend('ring_pc', {})),
+      ('Alt+Tab', Icons.tab_rounded, () => onSend('key_combo', {'combo': 'alt+tab'})),
+      ('Desktop', Icons.desktop_windows_outlined, () => onSend('key_combo', {'combo': 'win+d'})),
+      ('Task Mgr', Icons.speed_rounded, () => onSend('key_combo', {'combo': 'ctrl+shift+esc'})),
+    ];
+
+    final tiles = <Widget>[
+      for (final m in macros)
+        _deckTile(p, '${m['label'] ?? 'Macro'}', Icons.bolt_rounded, true, () {
+          HapticFeedback.lightImpact();
+          onRunMacro('${m['id'] ?? ''}');
+        }),
+      for (final b in builtIns)
+        _deckTile(p, b.$1, b.$2, false, () {
+          HapticFeedback.lightImpact();
+          b.$3();
+        }),
+    ];
+
+    return Scaffold(
+      backgroundColor: p.bg,
+      appBar: AppBar(title: Text('Kairo Stream Deck', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+      body: GridView.count(
+        crossAxisCount: 3,
+        padding: const EdgeInsets.all(14),
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        childAspectRatio: 1.0,
+        children: tiles,
+      ),
+    );
+  }
+
+  Widget _deckTile(MintuPalette p, String label, IconData icon, bool accentTint, VoidCallback onTap) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: accentTint ? p.accentSoft : p.surface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: accentTint ? p.accent.withValues(alpha: 0.4) : p.line),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 26, color: accentTint ? p.accent : p.text),
+            SizedBox(height: 8),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: p.text),
             ),
           ],
         ),

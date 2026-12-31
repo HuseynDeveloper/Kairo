@@ -1611,6 +1611,10 @@ export function renderDashboardHtml({
           <span id="remote-active-text">Remote desktop control is active.</span>
           <button type="button" class="secondary-btn" id="btn-stop-remote-control">Stop Remote Control</button>
         </div>
+        <div class="alert-bar hidden" id="prox-lock-banner" style="background:rgba(217,119,6,0.12);border-bottom:1px solid rgba(217,119,6,0.28);color:#B45309;">
+          <span id="prox-lock-text">Phone left — locking PC in 15s...</span>
+          <button type="button" class="secondary-btn" id="btn-cancel-prox-lock">Cancel Lock</button>
+        </div>
 
         <!-- PAIRING BANNER (VISIBLE WHEN DISCONNECTED) -->
         <section class="pair-banner" id="pair-banner">
@@ -1632,6 +1636,8 @@ export function renderDashboardHtml({
           <div class="send-header">
             <h2 class="section-title">Send to phone</h2>
             <div class="send-tools">
+              <button type="button" class="subtle-toggle" id="btn-vault-mode" title="Auto-wipe secret from clipboard after 30 seconds">Vault 30s: Off</button>
+              <button type="button" class="subtle-toggle hidden" id="btn-send-all" title="Broadcast text and files to all connected devices">Send All: Off</button>
               <button type="button" class="subtle-toggle" id="btn-send-clip-img" disabled>Clipboard Image</button>
               <button type="button" class="subtle-toggle" id="btn-show-qr">Show as QR</button>
               <button type="button" class="subtle-toggle" id="btn-auto-clip">Auto-Clipboard: Off</button>
@@ -1853,6 +1859,17 @@ export function renderDashboardHtml({
               <button type="button" class="mini-pill" data-ann-color="#F59E0B" style="color:#D97706;">Amber</button>
               <button type="button" class="mini-pill" id="btn-p2p-clear-ann">Clear Drawing</button>
             </div>
+            <div id="p2p-shortcuts" class="hidden" style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px;">
+              <button type="button" class="mini-pill" data-p2p-combo="alt+tab">Alt+Tab</button>
+              <button type="button" class="mini-pill" data-p2p-combo="win">Win</button>
+              <button type="button" class="mini-pill" data-p2p-combo="win+d">Win+D</button>
+              <button type="button" class="mini-pill" data-p2p-combo="ctrl+c">Ctrl+C</button>
+              <button type="button" class="mini-pill" data-p2p-combo="ctrl+v">Ctrl+V</button>
+              <button type="button" class="mini-pill" data-p2p-combo="ctrl+z">Ctrl+Z</button>
+              <button type="button" class="mini-pill" data-p2p-combo="esc">Esc</button>
+              <button type="button" class="mini-pill" data-p2p-combo="f5">F5</button>
+              <button type="button" class="mini-pill" data-p2p-combo="ctrl+shift+esc">TaskMgr</button>
+            </div>
             <div class="mirror-stage" id="p2p-stage" style="flex-direction:column;gap:8px;">
               <p class="empty-line" id="p2p-empty">Discover another Kairo PC on LAN or enter its IP + 6-digit PIN for live interactive remote desktop control.</p>
               <div class="p2p-stage-wrap">
@@ -1922,6 +1939,16 @@ export function renderDashboardHtml({
             <textarea class="notes-area" id="shared-notes-input" placeholder="Write notes, links, or code snippets synced live between PC and phone..."></textarea>
 
             <div class="sub-header" style="margin-top:18px;">
+              <h3 class="section-title">Quick Snippets (Ready Templates)</h3>
+            </div>
+            <div class="macro-grid" id="snippets-list"></div>
+            <form class="macro-form" id="snippet-add-form">
+              <input type="text" id="snippet-label" placeholder="Label (e.g. IBAN, Email, Address)" style="width:180px;" required />
+              <input type="text" id="snippet-text" placeholder="Template text to send in 1 click..." style="flex:1;" required />
+              <button type="submit" class="primary-btn">Save Snippet</button>
+            </form>
+
+            <div class="sub-header" style="margin-top:18px;">
               <h3 class="section-title" id="title-custom-macros">PC Quick Macros</h3>
             </div>
             <div class="macro-grid" id="macros-list"></div>
@@ -1964,6 +1991,18 @@ export function renderDashboardHtml({
               <label class="macro-card" style="cursor:pointer;">
                 <span style="font-size:12.5px;font-weight:500;">Battery 100% Full Alert</span>
                 <input type="checkbox" id="chk-bat-full" checked />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Proximity Auto-Lock (15s after disconnect)</span>
+                <input type="checkbox" id="chk-prox-lock" />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Focus Mode (Mute Phone Popups)</span>
+                <input type="checkbox" id="chk-focus-mode" />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Auto-Focus on Fullscreen Games / Slides</span>
+                <input type="checkbox" id="chk-auto-focus" checked />
               </label>
             </div>
             <div class="sub-header">
@@ -2017,6 +2056,8 @@ export function renderDashboardHtml({
         LAN: ${esc(lanIp)} &middot; Control Port: ${wsPort} &middot; Drop Port: ${httpPort} &middot; UDP Auto-Discovery: ${udpPort}
       </div>
       <div class="status-right">
+        <button type="button" class="status-link" id="btn-usb-mode" title="Enable USB Ultra-Fast wired tunnel (adb reverse)">USB: Standby</button>
+        <button type="button" class="status-link" id="btn-check-update" title="Check GitHub Releases for newer Kairo versions">v${esc(version)}</button>
         <button type="button" class="status-link" id="btn-guest-drop">Guest Drop</button>
         <button type="button" class="status-link" id="btn-cloud-status">Cloud E2E: Off</button>
         <button type="button" class="status-link" id="btn-theme-toggle">${theme === "dark" ? "Dark" : "Light"}</button>
@@ -2176,6 +2217,18 @@ export function renderDashboardHtml({
     const chkAutoBackup = document.getElementById("chk-auto-backup");
     const chkAutoSync = document.getElementById("chk-auto-sync");
     const chkBatFull = document.getElementById("chk-bat-full");
+    const chkProxLock = document.getElementById("chk-prox-lock");
+    const chkFocusMode = document.getElementById("chk-focus-mode");
+    const chkAutoFocus = document.getElementById("chk-auto-focus");
+    const proxLockBanner = document.getElementById("prox-lock-banner");
+    const proxLockText = document.getElementById("prox-lock-text");
+    const btnCancelProxLock = document.getElementById("btn-cancel-prox-lock");
+    const btnVaultMode = document.getElementById("btn-vault-mode");
+    const btnSendAll = document.getElementById("btn-send-all");
+    const btnUsbMode = document.getElementById("btn-usb-mode");
+    const btnCheckUpdate = document.getElementById("btn-check-update");
+    const snippetsListEl = document.getElementById("snippets-list");
+    const p2pShortcutsBar = document.getElementById("p2p-shortcuts");
     const btnPhoneUpload = document.getElementById("btn-phone-upload");
     const phoneUploadInput = document.getElementById("phone-upload-input");
     const btnPhoneMkdir = document.getElementById("btn-phone-mkdir");
@@ -2222,6 +2275,8 @@ export function renderDashboardHtml({
     let p2pAnnotateColor = "#EF4444";
     let p2pStrokePoints = [];
     let p2pAllStrokes = [];
+    let vaultModeOn = false;
+    let sendAllOn = false;
     let micAudioEs = null;
     let micAudioCtx = null;
     let micNextTime = 0;
@@ -2613,15 +2668,41 @@ export function renderDashboardHtml({
         applyTranslations();
       }
 
-      // Multi-device selector when 2+ devices are connected
+      // Multi-device selector & Broadcast toggle when 2+ devices are connected
       const devs = st.devices || [];
       if (devs.length > 1) {
         deviceSelect.classList.remove("hidden");
+        if (btnSendAll) btnSendAll.classList.remove("hidden");
         deviceSelect.innerHTML = devs
           .map((d) => '<option value="' + esc(d.device_id) + '"' + (d.device_id === st.activeDeviceId ? " selected" : "") + ">" + esc(d.device_name) + " (" + esc(d.transport) + ")</option>")
           .join("");
       } else {
         deviceSelect.classList.add("hidden");
+        if (btnSendAll) btnSendAll.classList.add("hidden");
+      }
+
+      // Proximity Auto-Lock countdown banner
+      if (proxLockBanner) {
+        if (st.proximityLockAt && st.proximityLockAt > Date.now()) {
+          proxLockBanner.classList.remove("hidden");
+          const sec = Math.max(1, Math.ceil((st.proximityLockAt - Date.now()) / 1000));
+          proxLockText.textContent = "Phone left — locking PC in " + sec + "s";
+        } else {
+          proxLockBanner.classList.add("hidden");
+        }
+      }
+
+      // USB Ultra-Fast Mode pill
+      if (btnUsbMode && st.usbBridge) {
+        btnUsbMode.textContent = st.usbBridge.active
+          ? "USB: Active (" + st.usbBridge.deviceCount + ")"
+          : "USB: Standby";
+      }
+
+      // Auto-Update badge
+      if (btnCheckUpdate && st.updateInfo && st.updateInfo.hasUpdate) {
+        btnCheckUpdate.textContent = "Update v" + st.updateInfo.latest;
+        btnCheckUpdate.style.color = "var(--accent)";
       }
 
       // Guest Web Drop panel
@@ -2684,6 +2765,9 @@ export function renderDashboardHtml({
         chkAutoBackup.checked = Boolean(st.automations.autoPhotoBackup);
         if (chkAutoSync) chkAutoSync.checked = Boolean(st.automations.autoSyncFolder);
         chkBatFull.checked = Boolean(st.automations.batteryFullAlert);
+        if (chkProxLock) chkProxLock.checked = Boolean(st.automations.proximityAutoLock);
+        if (chkFocusMode) chkFocusMode.checked = Boolean(st.automations.focusMode);
+        if (chkAutoFocus) chkAutoFocus.checked = Boolean(st.automations.autoFocusFullscreen);
       }
 
       // Sync folder card meta
@@ -2773,6 +2857,7 @@ export function renderDashboardHtml({
         btnP2pFile.classList.toggle("hidden", !p2pOn);
         p2pTypeForm.classList.toggle("hidden", !p2pOn);
         if (p2pToolbar) p2pToolbar.classList.toggle("hidden", !p2pOn);
+        if (p2pShortcutsBar) p2pShortcutsBar.classList.toggle("hidden", !p2pOn);
         if (p2pCanvas) p2pCanvas.classList.toggle("hidden", !p2pOn);
         p2pStatusText.textContent = p2pOn
           ? "Connected to " + st.p2p.hostName + " (" + st.p2p.host + ") · AES-256-GCM"
@@ -2914,6 +2999,37 @@ export function renderDashboardHtml({
       // Shared Notes
       if (typeof st.sharedNotes === "string" && document.activeElement !== sharedNotesInput) {
         sharedNotesInput.value = st.sharedNotes;
+      }
+
+      // Quick Snippets (Ready Templates)
+      const snips = st.snippets || [];
+      if (snippetsListEl) {
+        if (snips.length === 0) {
+          snippetsListEl.innerHTML = '<p class="empty-line">Save IBAN, email, address, or code snippets to send in 1 click.</p>';
+        } else {
+          snippetsListEl.innerHTML = snips
+            .map(
+              (s) =>
+                '<div class="macro-card">' +
+                '<div style="min-width:0;overflow:hidden;"><div style="font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(s.label) + '</div>' +
+                '<div style="font-size:11px;color:var(--secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(s.text) + '</div></div>' +
+                '<div style="display:flex;gap:8px;flex-shrink:0;">' +
+                '<button type="button" class="text-link" data-snip-send="' + esc(s.id) + '">Send</button>' +
+                '<button type="button" class="text-link" data-snip-del="' + esc(s.id) + '">&times;</button>' +
+                '</div></div>'
+            )
+            .join("");
+          snippetsListEl.querySelectorAll("[data-snip-send]").forEach((b) => {
+            b.addEventListener("click", () => {
+              fetch("/api/snippets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "send", id: b.getAttribute("data-snip-send"), sendAll: sendAllOn }) });
+            });
+          });
+          snippetsListEl.querySelectorAll("[data-snip-del]").forEach((b) => {
+            b.addEventListener("click", () => {
+              fetch("/api/snippets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "delete", id: b.getAttribute("data-snip-del") }) });
+            });
+          });
+        }
       }
 
       // Custom PC Macros
@@ -3127,7 +3243,7 @@ export function renderDashboardHtml({
       window.addEventListener("load", startEventsStream);
     }
 
-    // Send text or URL
+    // Send text or URL (supports Burn-After-Read Vault 30s & Multi-Device Send All)
     clipForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = clipInput.value.trim();
@@ -3135,10 +3251,61 @@ export function renderDashboardHtml({
       await fetch("/api/send-clipboard", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, ephemeralSec: vaultModeOn ? 30 : 0, sendAll: sendAllOn }),
       });
       clipInput.value = "";
       clipInput.focus();
+    });
+
+    btnVaultMode.addEventListener("click", () => {
+      vaultModeOn = !vaultModeOn;
+      btnVaultMode.classList.toggle("on", vaultModeOn);
+      btnVaultMode.textContent = vaultModeOn ? "Vault 30s: On" : "Vault 30s: Off";
+    });
+    if (btnSendAll) {
+      btnSendAll.addEventListener("click", () => {
+        sendAllOn = !sendAllOn;
+        btnSendAll.classList.toggle("on", sendAllOn);
+        btnSendAll.textContent = sendAllOn ? "Send All: On" : "Send All: Off";
+      });
+    }
+    if (btnCancelProxLock) {
+      btnCancelProxLock.addEventListener("click", () => fetch("/api/cancel-proximity-lock", { method: "POST" }));
+    }
+    if (btnUsbMode) {
+      btnUsbMode.addEventListener("click", async () => {
+        btnUsbMode.textContent = "USB: Checking...";
+        const r = await fetch("/api/usb-connect", { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        btnUsbMode.textContent = d.ok ? "USB: Active (" + (d.deviceCount || 1) + ")" : (d.adbFound ? "USB: No Phone" : "USB: Standby");
+      });
+    }
+    if (btnCheckUpdate) {
+      btnCheckUpdate.addEventListener("click", async () => {
+        const orig = btnCheckUpdate.textContent;
+        btnCheckUpdate.textContent = "Checking...";
+        const r = await fetch("/api/check-update");
+        const d = await r.json().catch(() => ({}));
+        if (d.hasUpdate) {
+          btnCheckUpdate.textContent = "Update v" + d.latest;
+          btnCheckUpdate.style.color = "var(--accent)";
+        } else {
+          btnCheckUpdate.textContent = "Up to date (v" + (d.current || "1.2.0") + ")";
+          setTimeout(() => { btnCheckUpdate.textContent = orig; }, 2200);
+        }
+      });
+    }
+    document.getElementById("snippet-add-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const label = document.getElementById("snippet-label").value.trim();
+      const text = document.getElementById("snippet-text").value.trim();
+      if (!label || !text) return;
+      await fetch("/api/snippets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "add", label, text }) });
+      document.getElementById("snippet-label").value = "";
+      document.getElementById("snippet-text").value = "";
+    });
+    document.querySelectorAll("[data-p2p-combo]").forEach((b) => {
+      b.addEventListener("click", () => sendP2p("key_combo", { combo: b.getAttribute("data-p2p-combo") }));
     });
 
     function fileMatchesFilter(name) {
@@ -3220,6 +3387,7 @@ export function renderDashboardHtml({
         const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/push-file");
         xhr.setRequestHeader("x-file-name", encodeURIComponent(f.name));
+        if (sendAllOn) xhr.setRequestHeader("x-send-all", "1");
         xhr.upload.onprogress = (ev) => {
           if (!ev.lengthComputable) return;
           const pct = Math.round((ev.loaded / Math.max(1, ev.total)) * 100);
@@ -3597,12 +3765,18 @@ export function renderDashboardHtml({
         lanEncryption: chkLanE2e.checked,
         autoPhotoBackup: chkAutoBackup.checked,
         autoSyncFolder: chkAutoSync ? chkAutoSync.checked : false,
+        proximityAutoLock: chkProxLock ? chkProxLock.checked : false,
+        focusMode: chkFocusMode ? chkFocusMode.checked : false,
+        autoFocusFullscreen: chkAutoFocus ? chkAutoFocus.checked : true,
         batteryFullAlert: chkBatFull.checked,
       }),
     });
     chkLanE2e.addEventListener("change", pushAutomations);
     chkAutoBackup.addEventListener("change", pushAutomations);
     if (chkAutoSync) chkAutoSync.addEventListener("change", pushAutomations);
+    if (chkProxLock) chkProxLock.addEventListener("change", pushAutomations);
+    if (chkFocusMode) chkFocusMode.addEventListener("change", pushAutomations);
+    if (chkAutoFocus) chkAutoFocus.addEventListener("change", pushAutomations);
     chkBatFull.addEventListener("change", pushAutomations);
 
     btnCopyLatest.addEventListener("click", () => {

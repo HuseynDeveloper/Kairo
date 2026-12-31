@@ -1,0 +1,15 @@
+[package]
+name = "kairo_setup"
+version = "1.2.0"
+edition = "2021"
+description = "1-click standalone Windows installer for Kairo"
+
+[[bin]]
+name = "Kairo-Setup"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -47,6 +47,11 @@ import {
   stopAnnotationOverlay,
   sendKeyboardText,
   sendSpecialKey,
+  sendKeyCombo,
+  enableUsbReverseTunnel,
+  listOpenWindows,
+  controlWindowByPid,
+  isFullscreenFocusActive,
   stopInputHelper,
   listAudioSessions,
   setAppAudioVolume,
@@ -377,8 +382,12 @@ function loadOrCreateConfig(configPath, envRelayUrl) {
       batteryFullAlert: saved.automations?.batteryFullAlert !== false,
       autoPhotoBackup: Boolean(saved.automations?.autoPhotoBackup),
       autoSyncFolder: Boolean(saved.automations?.autoSyncFolder),
+      proximityAutoLock: Boolean(saved.automations?.proximityAutoLock),
+      focusMode: Boolean(saved.automations?.focusMode),
+      autoFocusFullscreen: saved.automations?.autoFocusFullscreen !== false,
       lanEncryption: saved.automations?.lanEncryption !== false,
     },
+    snippets: Array.isArray(saved.snippets) ? saved.snippets.slice(0, 30) : [],
     customMacros:
       Array.isArray(saved.customMacros) && saved.customMacros.length > 0
         ? saved.customMacros.slice(0, 24)
@@ -516,6 +525,9 @@ export function createMintuConnectHost(options = {}) {
   let syncWatcher = null;
   let syncDebounceTimer = null;
   const syncRecentlyWritten = new Map(); // filename -> { sha256, ts }
+  let proximityLockTimer = null;
+  let usbPollTimer = null;
+  let vaultClearTimer = null;
 
   // Outgoing AnyDesk-style PC-to-PC controller session
   let p2pWs = null;
@@ -549,6 +561,9 @@ export function createMintuConnectHost(options = {}) {
     phonePreviewSeq: 0,
     phonePreviewMeta: null,
     syncFolder: { enabled: cfg.automations.autoSyncFolder, path: syncDir, fileCount: 0, lastSyncTs: 0 },
+    proximityLockAt: 0,
+    usbBridge: { active: false, deviceCount: 0, adbFound: false },
+    updateInfo: null,
     smsThreads: [],
     lastSmsStatus: null,
     remoteControlBy: "",
@@ -704,7 +719,47 @@ export function createMintuConnectHost(options = {}) {
     saveConfig();
   }
 
-  function pushBufferToActivePhone(rawName, buf, label = "Sent File", targetDir = "") {
+  function cancelProximityLockCountdown() {
+    if (proximityLockTimer) {
+      clearTimeout(proximityLockTimer);
+      proximityLockTimer = null;
+    }
+    if (state.proximityLockAt) {
+      state.proximityLockAt = 0;
+      pushSse();
+    }
+  }
+
+  function scheduleProximityLockCountdown() {
+    cancelProximityLockCountdown();
+    if (!cfg.automations.proximityAutoLock || state.pairedDevices.size > 0 || stopped) return;
+    const delayMs = 15000;
+    state.proximityLockAt = Date.now() + delayMs;
+    addActivity("Proximity Lock", "Phone disconnected — locking PC in 15s");
+    pushSse();
+    proximityLockTimer = setTimeout(async () => {
+      proximityLockTimer = null;
+      state.proximityLockAt = 0;
+      if (!stopped && cfg.automations.proximityAutoLock && state.pairedDevices.size === 0) {
+        if (enableSystemBridge) await lockPc();
+        addActivity("Proximity Lock", "PC auto-locked after phone left");
+      }
+      pushSse();
+    }, delayMs);
+  }
+
+  async function refreshUsbTunnel() {
+    if (!enableSystemBridge || stopped) return;
+    try {
+      const info = getPairInfo();
+      const res = await enableUsbReverseTunnel(info.wsPort, info.httpPort);
+      const changed = state.usbBridge.active !== res.ok || state.usbBridge.deviceCount !== res.deviceCount;
+      state.usbBridge = { active: Boolean(res.ok), deviceCount: res.deviceCount || 0, adbFound: Boolean(res.adbFound) };
+      if (changed) pushSse();
+    } catch {}
+  }
+
+  function pushBufferToActivePhone(rawName, buf, label = "Sent File", targetDir = "", sendAll = false) {
     const id = crypto.randomUUID();
     const { safeName } = resolveSafeChild(sentDir, rawName);
     const { fullPath } = resolveSafeChild(sentDir, `${id}-${safeName}`);
@@ -714,19 +769,31 @@ export function createMintuConnectHost(options = {}) {
     state.sentFilesList.unshift({ id, name: safeName, size: buf.length, ts: item.ts });
     if (state.sentFilesList.length > 40) state.sentFilesList.length = 40;
 
-    const target = getActivePeer();
-    if (target) {
-      if (target.meta.transport === "CLOUD") {
-        if (buf.length <= MAX_CLOUD_FILE_BYTES) {
-          sendToPeer(target.peer, "cloud_file_drop", {
-            name: safeName,
-            size: buf.length,
-            target_dir: targetDir,
-            data_b64: buf.toString("base64"),
-          });
+    if (sendAll) {
+      for (const [peer, meta] of authenticatedSockets.entries()) {
+        if (meta.transport === "CLOUD") {
+          if (buf.length <= MAX_CLOUD_FILE_BYTES) {
+            sendToPeer(peer, "cloud_file_drop", { name: safeName, size: buf.length, target_dir: targetDir, data_b64: buf.toString("base64") });
+          }
+        } else {
+          sendToPeer(peer, "pc_file_offer", { id, name: safeName, size: buf.length, target_dir: targetDir, ts: item.ts });
         }
-      } else {
-        sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, target_dir: targetDir, ts: item.ts });
+      }
+    } else {
+      const target = getActivePeer();
+      if (target) {
+        if (target.meta.transport === "CLOUD") {
+          if (buf.length <= MAX_CLOUD_FILE_BYTES) {
+            sendToPeer(target.peer, "cloud_file_drop", {
+              name: safeName,
+              size: buf.length,
+              target_dir: targetDir,
+              data_b64: buf.toString("base64"),
+            });
+          }
+        } else {
+          sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, target_dir: targetDir, ts: item.ts });
+        }
       }
     }
     addActivity(label, safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
@@ -886,6 +953,10 @@ export function createMintuConnectHost(options = {}) {
       phonePreviewSeq: state.phonePreviewSeq,
       phonePreviewMeta: state.phonePreviewMeta,
       syncFolder: state.syncFolder,
+      proximityLockAt: state.proximityLockAt,
+      usbBridge: state.usbBridge,
+      updateInfo: state.updateInfo,
+      snippets: cfg.snippets,
       smsThreads: state.smsThreads.slice(0, 40),
       lastSmsStatus: state.lastSmsStatus,
       remoteControlBy: state.remoteControlBy,
@@ -1064,6 +1135,7 @@ export function createMintuConnectHost(options = {}) {
         pairedAt: Date.now(),
       });
       activeDeviceId = devId;
+      cancelProximityLockCountdown();
       upsertTrustedDevice(devId, devName, remoteIp);
 
       const netInfo = getLanNetworkInfo();
@@ -1079,6 +1151,8 @@ export function createMintuConnectHost(options = {}) {
         pc_stats: getSystemStats(),
         shared_notes: cfg.sharedNotes,
         macros: cfg.customMacros,
+        snippets: cfg.snippets,
+        focus_mode: Boolean(cfg.automations.focusMode),
         cloud: {
           relay_url: cfg.relayUrl,
           room_id: cfg.roomId,
@@ -1160,11 +1234,25 @@ export function createMintuConnectHost(options = {}) {
 
     if (type === "clipboard_sync") {
       const txt = String(payload.text || "").slice(0, 65536);
-      pushClipboardHistory(txt, auth.deviceName);
-      lastPolledWinClip = txt;
-      if (enableSystemBridge && txt) await writeSystemClipboard(txt);
-      sendToPeer(peer, "clipboard_ack", { length: txt.length });
-      addActivity("Clipboard", "Copied item from phone", txt.slice(0, 90), { kind: "clipboard" });
+      const ephemeralSec = Math.max(0, Math.min(300, Math.round(Number(payload.ephemeral_sec || 0))));
+      if (ephemeralSec > 0) {
+        lastPolledWinClip = txt;
+        if (enableSystemBridge && txt) await writeSystemClipboard(txt);
+        if (vaultClearTimer) clearTimeout(vaultClearTimer);
+        vaultClearTimer = setTimeout(async () => {
+          vaultClearTimer = null;
+          lastPolledWinClip = "";
+          if (enableSystemBridge) await writeSystemClipboard("");
+        }, ephemeralSec * 1000);
+        sendToPeer(peer, "clipboard_ack", { length: txt.length, ephemeral_sec: ephemeralSec });
+        addActivity("Vault (Burn-After-Read)", `Secret copied (${ephemeralSec}s auto-wipe)`, "", { kind: "clipboard" });
+      } else {
+        pushClipboardHistory(txt, auth.deviceName);
+        lastPolledWinClip = txt;
+        if (enableSystemBridge && txt) await writeSystemClipboard(txt);
+        sendToPeer(peer, "clipboard_ack", { length: txt.length });
+        addActivity("Clipboard", "Copied item from phone", txt.slice(0, 90), { kind: "clipboard" });
+      }
       pushSse();
       return;
     }
@@ -1231,6 +1319,46 @@ export function createMintuConnectHost(options = {}) {
     }
     if (type === "key_special") {
       if (enableSystemBridge) sendSpecialKey(payload.key);
+      return;
+    }
+
+    if (type === "key_combo") {
+      if (enableSystemBridge) sendKeyCombo(payload.combo);
+      return;
+    }
+
+    // Live PC Window / App Switcher
+    if (type === "pc_windows_req") {
+      const items = enableSystemBridge ? await listOpenWindows() : [];
+      sendToPeer(peer, "pc_windows", { items });
+      return;
+    }
+
+    if (type === "pc_window_action") {
+      const ok = enableSystemBridge ? await controlWindowByPid(payload.pid, String(payload.action || "focus")) : true;
+      sendToPeer(peer, "pc_window_ack", { pid: payload.pid, action: payload.action, ok });
+      if (enableSystemBridge) {
+        setTimeout(async () => {
+          const items = await listOpenWindows();
+          sendToPeer(peer, "pc_windows", { items });
+        }, 350);
+      }
+      return;
+    }
+
+    // Quick Snippets Sync
+    if (type === "snippets_req") {
+      sendToPeer(peer, "snippets_list", { items: cfg.snippets });
+      return;
+    }
+
+    // Focus / Do-Not-Disturb Mode Sync
+    if (type === "focus_mode_set") {
+      cfg.automations.focusMode = Boolean(payload.enabled);
+      saveConfig();
+      sendToActiveOrAll("focus_mode_sync", { enabled: cfg.automations.focusMode }, true);
+      addActivity("Focus Sync", cfg.automations.focusMode ? "Focus Mode enabled (notifications muted)" : "Focus Mode disabled");
+      pushSse();
       return;
     }
 
@@ -1746,17 +1874,20 @@ export function createMintuConnectHost(options = {}) {
       const canReply = Boolean(payload.can_reply);
       addActivity(appName, title, body, { key, can_reply: canReply, kind: "notification" });
 
-      // Auto-OTP / 2FA code capture
+      // Auto-OTP / 2FA code capture (respects Focus Mode & Windows fullscreen game/presentation detection)
+      const suppressToast =
+        Boolean(cfg.automations.focusMode) ||
+        (enableSystemBridge && cfg.automations.autoFocusFullscreen && (await isFullscreenFocusActive()));
       const otp = cfg.autoOtp ? extractOtpCode(title, body) : null;
       if (otp) {
         pushClipboardHistory(otp, `${appName} OTP`);
         lastPolledWinClip = otp;
         if (enableSystemBridge) {
           await writeSystemClipboard(otp);
-          showWindowsToast("OTP Copied", `Code ${otp} copied`, "Press Ctrl+V to paste");
+          if (!suppressToast) showWindowsToast("OTP Copied", `Code ${otp} copied`, "Press Ctrl+V to paste");
         }
         addActivity("OTP Auto-Copy", `Code ${otp} copied to PC clipboard`, appName, { kind: "clipboard" });
-      } else if (enableSystemBridge && (title || body)) {
+      } else if (enableSystemBridge && !suppressToast && (title || body)) {
         showWindowsToast(appName, title, body);
       }
       pushSse();
@@ -1970,7 +2101,10 @@ export function createMintuConnectHost(options = {}) {
         if (auth.token) activeTokens.delete(auth.token);
         state.pairedDevices.delete(auth.deviceId);
         ensureActiveDeviceId();
-        if (state.pairedDevices.size === 0) state.lastHeartbeat = null;
+        if (state.pairedDevices.size === 0) {
+          state.lastHeartbeat = null;
+          scheduleProximityLockCountdown();
+        }
         addActivity("Pairing", `${auth.deviceName} disconnected`);
         pushSse();
       }
@@ -2463,10 +2597,17 @@ export function createMintuConnectHost(options = {}) {
       try {
         const body = await readJson();
         const text = String(body.text || "").trim().slice(0, 65536);
+        const ephemeralSec = Math.max(0, Math.min(300, Math.round(Number(body.ephemeralSec || 0))));
+        const sendAll = Boolean(body.sendAll);
         if (text) {
-          pushClipboardHistory(text, hostName);
-          sendToActiveOrAll("clipboard_sync", { text, source_device: hostName }, false);
-          addActivity("Clipboard", "Copied 1 item to phone clipboard", text.slice(0, 80), { kind: "clipboard" });
+          if (ephemeralSec > 0) {
+            sendToActiveOrAll("clipboard_sync", { text, ephemeral_sec: ephemeralSec, source_device: hostName }, sendAll);
+            addActivity("Vault (Burn-After-Read)", `Sent secret (${ephemeralSec}s auto-wipe)${sendAll ? " to all devices" : ""}`, "", { kind: "clipboard" });
+          } else {
+            pushClipboardHistory(text, hostName);
+            sendToActiveOrAll("clipboard_sync", { text, source_device: hostName }, sendAll);
+            addActivity("Clipboard", sendAll ? "Broadcasted text to all devices" : "Copied 1 item to phone clipboard", text.slice(0, 80), { kind: "clipboard" });
+          }
           pushSse();
         }
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
@@ -2882,8 +3023,9 @@ export function createMintuConnectHost(options = {}) {
     if (req.method === "POST" && urlPath === "/api/push-file") {
       try {
         const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `pc-file-${Date.now()}.bin`));
+        const sendAll = String(req.headers["x-send-all"] || "") === "1";
         const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
-        const resFile = pushBufferToActivePhone(rawName, buf, "Sent File");
+        const resFile = pushBufferToActivePhone(rawName, buf, sendAll ? "Broadcast File (All)" : "Sent File", "", sendAll);
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, ...resFile }));
       } catch (err) {
@@ -3101,6 +3243,15 @@ export function createMintuConnectHost(options = {}) {
           startSyncFolderWatcher();
           if (body.autoSyncFolder) triggerAutoSyncNow();
         }
+        if (typeof body.proximityAutoLock === "boolean") {
+          cfg.automations.proximityAutoLock = body.proximityAutoLock;
+          if (!body.proximityAutoLock) cancelProximityLockCountdown();
+        }
+        if (typeof body.focusMode === "boolean") {
+          cfg.automations.focusMode = body.focusMode;
+          sendToActiveOrAll("focus_mode_sync", { enabled: cfg.automations.focusMode }, true);
+        }
+        if (typeof body.autoFocusFullscreen === "boolean") cfg.automations.autoFocusFullscreen = body.autoFocusFullscreen;
         if (typeof body.lanEncryption === "boolean") cfg.automations.lanEncryption = body.lanEncryption;
         saveConfig();
         pushSse();
@@ -3110,6 +3261,91 @@ export function createMintuConnectHost(options = {}) {
         res.writeHead(400, SECURITY_HEADERS);
         res.end("Bad JSON");
       }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/cancel-proximity-lock") {
+      cancelProximityLockCountdown();
+      addActivity("Proximity Lock", "Auto-lock canceled by user");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    // Quick Snippets (Ready Templates)
+    if (req.method === "POST" && urlPath === "/api/snippets") {
+      try {
+        const body = await readJson();
+        const mode = String(body.mode || "add");
+        if (mode === "add") {
+          const label = String(body.label || "").trim().slice(0, 48);
+          const text = String(body.text || "").trim().slice(0, 4000);
+          if (label && text) {
+            cfg.snippets.unshift({ id: crypto.randomUUID(), label, text });
+            if (cfg.snippets.length > 30) cfg.snippets.length = 30;
+            saveConfig();
+            sendToActiveOrAll("snippets_list", { items: cfg.snippets }, true);
+          }
+        } else if (mode === "delete") {
+          cfg.snippets = cfg.snippets.filter((s) => s.id !== String(body.id || ""));
+          saveConfig();
+          sendToActiveOrAll("snippets_list", { items: cfg.snippets }, true);
+        } else if (mode === "send") {
+          const sn = cfg.snippets.find((s) => s.id === String(body.id || ""));
+          if (sn) {
+            pushClipboardHistory(sn.text, hostName);
+            sendToActiveOrAll("clipboard_sync", { text: sn.text, source_device: hostName }, Boolean(body.sendAll));
+            addActivity("Snippet", `Sent "${sn.label}" to phone`, "", { kind: "clipboard" });
+          }
+        }
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snippets: cfg.snippets }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    // USB Ultra-Fast Wired Tunnel trigger
+    if (req.method === "POST" && urlPath === "/api/usb-connect") {
+      await refreshUsbTunnel();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: state.usbBridge.active, ...state.usbBridge }));
+      return;
+    }
+
+    // GitHub Releases Auto-Update Checker (non-blocking, privacy-clean)
+    if (req.method === "GET" && urlPath === "/api/check-update") {
+      try {
+        const ctrl = new AbortController();
+        const to = setTimeout(() => ctrl.abort(), 4500);
+        const r = await fetch("https://api.github.com/repos/HuseynDeveloper/Kairo/releases/latest", {
+          headers: { "User-Agent": `Kairo/${PKG_VERSION}`, Accept: "application/vnd.github+json" },
+          signal: ctrl.signal,
+        });
+        clearTimeout(to);
+        if (r.ok) {
+          const data = await r.json();
+          const latestTag = String(data.tag_name || "").replace(/^v/i, "").trim();
+          const newer = latestTag && latestTag !== PKG_VERSION && latestTag.localeCompare(PKG_VERSION, undefined, { numeric: true }) > 0;
+          state.updateInfo = {
+            current: PKG_VERSION,
+            latest: latestTag || PKG_VERSION,
+            hasUpdate: Boolean(newer),
+            url: String(data.html_url || "https://github.com/HuseynDeveloper/Kairo/releases"),
+            checkedAt: Date.now(),
+          };
+          pushSse();
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...state.updateInfo }));
+          return;
+        }
+      } catch {}
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, current: PKG_VERSION, latest: PKG_VERSION, hasUpdate: false }));
       return;
     }
 
@@ -3501,7 +3737,11 @@ export function createMintuConnectHost(options = {}) {
               if (cfg.relayUrl) startCloudRelay();
               startAutoClipboardWatcher();
               startSyncFolderWatcher();
-              if (enableSystemBridge) listPcMonitors().then((m) => { state.monitors = m; });
+              if (enableSystemBridge) {
+                listPcMonitors().then((m) => { state.monitors = m; });
+                refreshUsbTunnel();
+                usbPollTimer = setInterval(refreshUsbTunnel, 12000);
+              }
               const info = getPairInfo();
               resolve({ ...info, udpPort: boundUdpPort });
             };
@@ -3541,6 +3781,9 @@ export function createMintuConnectHost(options = {}) {
       new Promise((resolve) => {
         stopped = true;
         if (clipPollTimer) clearInterval(clipPollTimer);
+        if (usbPollTimer) clearInterval(usbPollTimer);
+        if (proximityLockTimer) clearTimeout(proximityLockTimer);
+        if (vaultClearTimer) clearTimeout(vaultClearTimer);
         if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
         if (syncWatcher) {
           try { syncWatcher.close(); } catch {}

@@ -161,6 +161,11 @@ while ($true) {
       $vk = [byte]([int]$parts[1])
       [MintuInput]::keybd_event($vk, 0, 0, [UIntPtr]::Zero)
       [MintuInput]::keybd_event($vk, 0, 2, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'COMBO' -and $parts.Length -ge 2) {
+      $vks = $parts[1].Split(',') | ForEach-Object { [byte]([int]$_) }
+      foreach ($k in $vks) { [MintuInput]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }
+      Start-Sleep -Milliseconds 35
+      for ($i = $vks.Length - 1; $i -ge 0; $i--) { [MintuInput]::keybd_event($vks[$i], 0, 2, [UIntPtr]::Zero) }
     } elseif ($cmd -eq 'TXT' -and $parts.Length -ge 2) {
       $txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
       $escaped = $txt -replace '([+^%~(){}\\[\\]])','{$1}'
@@ -1259,4 +1264,157 @@ export async function runSafePcMacro(macro) {
     return setMasterAudio(v, false);
   }
   return false;
+}
+
+const KEY_COMBO_MAP = {
+  "alt+tab": [0x12, 0x09],
+  "win": [0x5b],
+  "win+d": [0x5b, 0x44],
+  "ctrl+c": [0x11, 0x43],
+  "ctrl+v": [0x11, 0x56],
+  "ctrl+z": [0x11, 0x5a],
+  "ctrl+a": [0x11, 0x41],
+  "esc": [0x1b],
+  "f5": [0x74],
+  "alt+f4": [0x12, 0x73],
+  "ctrl+shift+esc": [0x11, 0x10, 0x1b],
+};
+
+/** Sends a strictly allowlisted Windows keyboard shortcut combo for AnyDesk remote control. */
+export function sendKeyCombo(comboName) {
+  const vks = KEY_COMBO_MAP[String(comboName || "").toLowerCase().trim()];
+  if (!vks) return false;
+  const helper = ensureInputHelper();
+  if (!helper) return false;
+  helper.stdin.write(`COMBO|${vks.join(",")}\n`);
+  return true;
+}
+
+function findAdbBinary() {
+  const bin = process.platform === "win32" ? "adb.exe" : "adb";
+  const candidates = [
+    process.env.ADB_PATH,
+    process.env.ANDROID_HOME ? path.join(process.env.ANDROID_HOME, "platform-tools", bin) : null,
+    process.env.ANDROID_SDK_ROOT ? path.join(process.env.ANDROID_SDK_ROOT, "platform-tools", bin) : null,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Android", "Sdk", "platform-tools", bin) : null,
+    "D:\\Android\\Sdk\\platform-tools\\adb.exe",
+    "C:\\Android\\Sdk\\platform-tools\\adb.exe",
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return bin;
+}
+
+/** Auto-configures USB Ultra-Fast wired tunnel via adb reverse (100+ MB/s, zero Wi-Fi needed). */
+export function enableUsbReverseTunnel(wsPort = 48101, httpPort = 48102) {
+  return new Promise((resolve) => {
+    const adb = findAdbBinary();
+    execFile(adb, ["devices"], { timeout: 6500, windowsHide: true }, (err, stdout) => {
+      if (err) {
+        resolve({ ok: false, adbFound: err.code !== "ENOENT", deviceCount: 0 });
+        return;
+      }
+      const lines = String(stdout || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("List of devices") && /\tdevice$/.test(l));
+      if (lines.length === 0) {
+        resolve({ ok: false, adbFound: true, deviceCount: 0 });
+        return;
+      }
+      execFile(adb, ["reverse", `tcp:${wsPort}`, `tcp:${wsPort}`], { timeout: 4000, windowsHide: true }, (e1) => {
+        execFile(adb, ["reverse", `tcp:${httpPort}`, `tcp:${httpPort}`], { timeout: 4000, windowsHide: true }, (e2) => {
+          resolve({ ok: !e1 && !e2, adbFound: true, deviceCount: lines.length });
+        });
+      });
+    });
+  });
+}
+
+/** Lists currently open titled top-level Windows applications for the Live PC Window Switcher. */
+export async function listOpenWindows() {
+  if (process.platform !== "win32") return [];
+  const ps = `
+$procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) } | Select-Object -First 28 Id, ProcessName, MainWindowTitle
+$out = @()
+foreach ($p in $procs) {
+  $out += @{ pid = [int]$p.Id; name = [string]$p.ProcessName; title = [string]$p.MainWindowTitle }
+}
+ConvertTo-Json -InputObject $out -Compress
+`;
+  const res = await runEncodedPs(ps, 4500);
+  if (!res.ok || !res.stdout.trim()) return [];
+  try {
+    const parsed = JSON.parse(res.stdout.trim());
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr
+      .filter((w) => w && w.pid && w.title)
+      .map((w) => ({
+        pid: Number(w.pid),
+        name: String(w.name || "").slice(0, 48),
+        title: String(w.title || "").slice(0, 100),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/** Gracefully focuses, minimizes, or closes an open window by PID (never force-kills). */
+export async function controlWindowByPid(pid, action = "focus") {
+  if (process.platform !== "win32") return false;
+  const safePid = Math.round(Number(pid) || 0);
+  const safeAct = ["focus", "minimize", "close"].includes(action) ? action : "focus";
+  if (safePid <= 4) return false;
+  const ps = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KairoWinCtrl {
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+$p = Get-Process -Id ${safePid} -ErrorAction SilentlyContinue
+if ($null -eq $p -or $p.MainWindowHandle -eq 0) { exit 1 }
+if ('${safeAct}' -eq 'focus') {
+  [KairoWinCtrl]::ShowWindowAsync($p.MainWindowHandle, 9) | Out-Null
+  [KairoWinCtrl]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+} elseif ('${safeAct}' -eq 'minimize') {
+  [KairoWinCtrl]::ShowWindowAsync($p.MainWindowHandle, 6) | Out-Null
+} elseif ('${safeAct}' -eq 'close') {
+  $p.CloseMainWindow() | Out-Null
+}
+`;
+  const res = await runEncodedPs(ps, 3500);
+  return res.ok;
+}
+
+let cachedFocusCheck = { busy: false, ts: 0 };
+
+/** Detects fullscreen games, videos, or presentations on Windows via SHQueryUserNotificationState. */
+export async function isFullscreenFocusActive() {
+  if (process.platform !== "win32") return false;
+  if (Date.now() - cachedFocusCheck.ts < 4000) return cachedFocusCheck.busy;
+  const ps = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KairoFocusCheck {
+  [DllImport("shell32.dll")]
+  public static extern int SHQueryUserNotificationState(out int pquns);
+}
+"@
+$st = 0
+[KairoFocusCheck]::SHQueryUserNotificationState([ref]$st) | Out-Null
+Write-Output $st
+`;
+  const res = await runEncodedPs(ps, 2500);
+  const code = Number(res.stdout.trim() || 0);
+  // 2 = QUNS_BUSY (fullscreen), 3 = QUNS_RUNNING_D3D_FULL_SCREEN, 4 = QUNS_PRESENTATION_MODE
+  const busy = code === 2 || code === 3 || code === 4;
+  cachedFocusCheck = { busy, ts: Date.now() };
+  return busy;
 }

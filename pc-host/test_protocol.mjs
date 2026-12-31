@@ -630,6 +630,37 @@ test("Protocol Rev 7: Multi-Monitor, High-FPS Config, Auto-Sync, Previewer, Phon
     assert.equal(mkMsg.type, "phone_mkdir_req");
     assert.equal(mkMsg.payload.name, "WorkDocs");
 
+    // 6. Quick Snippets, Vault 30s, Focus Mode, Proximity Lock, Shortcuts & Window Switcher
+    const snipRes = await (await fetch(`http://127.0.0.1:${info.httpPort}/api/snippets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "add", label: "Email", text: "dev@kairo.app" }),
+    })).json();
+    assert.equal(snipRes.ok, true);
+    assert.equal(snipRes.snippets.length, 1);
+    const snipPush = await recvDec();
+    assert.equal(snipPush.type, "snippets_list");
+
+    await fetch(`http://127.0.0.1:${info.httpPort}/api/send-clipboard`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "TopSecret123", ephemeralSec: 30, sendAll: true }),
+    });
+    const vaultMsg = await recvDec();
+    assert.equal(vaultMsg.type, "clipboard_sync");
+    assert.equal(vaultMsg.payload.ephemeral_sec, 30);
+    assert.ok(!host.state.clipboardHistory.some((h) => h.text === "TopSecret123"));
+
+    sendEnc("focus_mode_set", { enabled: true });
+    const fmMsg = await recvDec();
+    assert.equal(fmMsg.type, "focus_mode_sync");
+    assert.equal(fmMsg.payload.enabled, true);
+
+    sendEnc("pc_windows_req", {});
+    const winMsg = await recvDec();
+    assert.equal(winMsg.type, "pc_windows");
+    assert.ok(Array.isArray(winMsg.payload.items));
+
     client.close();
   } finally {
     await host.stop();

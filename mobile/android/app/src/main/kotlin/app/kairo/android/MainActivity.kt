@@ -79,6 +79,7 @@ class MainActivity : FlutterActivity() {
     private var pendingOcrUri: Uri? = null
     private var torchEnabled: Boolean = false
     private var pendingSharePayload: Map<String, Any>? = null
+    private var pendingQuickAction: String? = null
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -104,12 +105,21 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleIncomingShareIntent(intent)
+        handleQuickActionIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+        handleQuickActionIntent(intent)
+    }
+
+    private fun handleQuickActionIntent(intent: Intent?) {
+        val act = intent?.getStringExtra("kairo_quick_action") ?: return
+        if (act.isBlank()) return
+        pendingQuickAction = act
+        mainHandler.post { methodChannel?.invokeMethod("onQuickTileAction", mapOf("action" to act)) }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -279,6 +289,11 @@ class MainActivity : FlutterActivity() {
                     val p = pendingSharePayload
                     pendingSharePayload = null
                     result.success(p)
+                }
+                "takePendingQuickAction" -> {
+                    val a = pendingQuickAction
+                    pendingQuickAction = null
+                    result.success(a)
                 }
                 "setForegroundService" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false

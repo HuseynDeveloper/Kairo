@@ -10,11 +10,18 @@
 </p>
 
 <p align="center">
+  <a href="https://kairobridge.pages.dev"><img src="https://img.shields.io/badge/website-kairobridge.pages.dev-0A66FF?style=flat-square" alt="Official Website" /></a>
   <a href="https://github.com/HuseynDeveloper/Kairo/releases"><img src="https://img.shields.io/badge/version-v1.2.0-0A66FF?style=flat-square" alt="Version v1.2.0" /></a>
   <img src="https://img.shields.io/badge/protocol-KCP%2F1.0%20Rev%207-1F9D55?style=flat-square" alt="Protocol Rev 7" />
   <img src="https://img.shields.io/badge/encryption-AES--256--GCM-1D1D1F?style=flat-square" alt="AES-256-GCM" />
   <img src="https://img.shields.io/badge/languages-25%20(incl.%20RTL)-0A66FF?style=flat-square" alt="25 Languages" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6E6E73?style=flat-square" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <strong>Official Website:</strong> <a href="https://kairobridge.pages.dev">https://kairobridge.pages.dev</a> &nbsp;|&nbsp;
+  <a href="https://github.com/HuseynDeveloper/Kairo/releases/latest">Download v1.2.0</a> &nbsp;|&nbsp;
+  <a href="PRIVACY_POLICY.md">Privacy Policy</a>
 </p>
 
 ---

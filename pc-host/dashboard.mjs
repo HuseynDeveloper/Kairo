@@ -1396,6 +1396,9 @@ export function renderDashboardHtml({
     let currentLang = "${esc(lang)}";
     let currentTheme = "${esc(theme === "dark" ? "dark" : "light")}";
     let lastGuestId = "";
+    let activeTab = "overview";
+    let renderedPin = pinDisplay.getAttribute("data-pin") || "";
+    let lastState = null;
 
     function tr(key) {
       return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -1445,10 +1448,6 @@ export function renderDashboardHtml({
       btnThemeToggle.textContent = currentTheme === "dark" ? tr("theme_dark") : tr("theme_light");
     }
     applyTranslations();
-
-    let activeTab = "overview";
-    let renderedPin = pinDisplay.getAttribute("data-pin") || "";
-    let lastState = null;
 
     function esc(s) {
       return String(s ?? "")
@@ -1810,14 +1809,21 @@ export function renderDashboardHtml({
       }
     }
 
-    window.addEventListener("load", () => {
+    function startEventsStream() {
       const es = new EventSource("/events");
       es.onmessage = (ev) => {
         try {
           renderState(JSON.parse(ev.data));
-        } catch {}
+        } catch (err) {
+          console.error("renderState error:", err);
+        }
       };
-    });
+    }
+    if (document.readyState === "complete") {
+      startEventsStream();
+    } else {
+      window.addEventListener("load", startEventsStream);
+    }
 
     // Send text or URL
     clipForm.addEventListener("submit", async (e) => {

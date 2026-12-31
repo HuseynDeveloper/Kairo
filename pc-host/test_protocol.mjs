@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createMintuConnectHost, decodeWsFrames, sanitizeFilename, extractOtpCode } from "./server.mjs";
+import { renderDashboardHtml } from "./dashboard.mjs";
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from "./i18n.mjs";
 
 function encodeClientFrame(text) {
@@ -337,4 +338,116 @@ test("Security: PIN brute-force rate limiting locks out after 5 failed attempts"
     await host.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Dashboard UI: inline script boots without errors and renders Connected SSE state", () => {
+  const html = renderDashboardHtml({
+    hostName: "Studio-PC",
+    lanIp: "192.168.1.42",
+    wsPort: 48101,
+    httpPort: 48102,
+    pin: "482916",
+    qrSvg: "<svg/>",
+  });
+  const m = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m && m[1], "Dashboard HTML must include inline script");
+
+  const els = new Map();
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    return {
+      id,
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      placeholder: "",
+      title: "",
+      disabled: true,
+      _attrs: { "data-pin": "482916" },
+      _classes: classes,
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => {
+          if (f === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (f) classes.add(c);
+          else classes.delete(c);
+        },
+        contains: (c) => classes.has(c),
+      },
+      getAttribute(k) {
+        return this._attrs[k] || "";
+      },
+      setAttribute(k, v) {
+        this._attrs[k] = String(v);
+      },
+      addEventListener() {},
+      querySelector() {
+        return makeEl();
+      },
+      querySelectorAll() {
+        return [];
+      },
+      focus() {},
+      click() {},
+    };
+  };
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, makeEl(id));
+    return els.get(id);
+  };
+  let esInstance = null;
+  const ctx = {
+    document: {
+      readyState: "complete",
+      activeElement: null,
+      documentElement: makeEl("html"),
+      getElementById: getEl,
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener() {} },
+    EventSource: class {
+      constructor(u) {
+        this.url = u;
+        esInstance = this;
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => "<svg/>" }),
+    console,
+    Set,
+    Date,
+    JSON,
+    String,
+    Number,
+    Boolean,
+    Math,
+    encodeURIComponent,
+  };
+  const fn = new Function(...Object.keys(ctx), m[1]);
+  fn(...Object.values(ctx));
+  assert.equal(esInstance?.url, "/events");
+
+  esInstance.onmessage({
+    data: JSON.stringify({
+      pairedCount: 1,
+      connectedDeviceName: "Pixel 9",
+      connectionMode: "LAN",
+      pin: "482916",
+      devices: [{ device_id: "d1", device_name: "Pixel 9", transport: "LAN" }],
+      activeDeviceId: "d1",
+      lastHeartbeat: { battery_percent: 88, is_charging: true },
+      recentNotifications: [],
+      receivedFiles: [],
+      phonePhotos: [],
+      phoneFiles: [],
+      cloud: { enabled: false, connected: false, peerOnline: false, relayUrl: "" },
+    }),
+  });
+  assert.equal(getEl("sidebar-status").textContent, "Connected");
+  assert.equal(getEl("sidebar-device").textContent, "Pixel 9");
+  assert.equal(getEl("pair-banner")._classes.has("hidden"), true);
+  assert.equal(getEl("btn-send-clip").disabled, false);
 });

@@ -348,8 +348,8 @@ fn main() -> wry::Result<()> {
     let window = WindowBuilder::new()
         .with_title("Kairo")
         .with_window_icon(win_icon)
-        .with_inner_size(LogicalSize::new(1220.0, 760.0))
-        .with_min_inner_size(LogicalSize::new(1000.0, 640.0))
+        .with_inner_size(LogicalSize::new(1120.0, 680.0))
+        .with_min_inner_size(LogicalSize::new(960.0, 600.0))
         .build(&event_loop)
         .expect("Failed to create Kairo window");
 

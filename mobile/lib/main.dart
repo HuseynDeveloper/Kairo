@@ -300,6 +300,11 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   String _cloudRoomSecret = '';
   String _savedHostName = '';
   String _savedMacAddress = '';
+  String _savedPin = '';
+  bool _autoReconnectEnabled = true;
+  bool _userInitiatedDisconnect = false;
+  Timer? _reconnectTimer;
+  int _reconnectAttempts = 0;
   List<Map<String, dynamic>> _audioSessions = [];
   List<Map<String, dynamic>> _macros = [];
   List<Map<String, dynamic>> _snippets = [];
@@ -460,6 +465,34 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _refreshDeviceInfo();
+      if (!_paired && !_connecting && _autoReconnectEnabled && !_userInitiatedDisconnect) {
+        _reconnectAttempts = 0;
+        unawaited(_trySilentAutoReconnect());
+      }
+    }
+  }
+
+  void _scheduleSilentReconnect() {
+    _reconnectTimer?.cancel();
+    if (!_autoReconnectEnabled || _userInitiatedDisconnect || _paired || _reconnectAttempts >= 6) return;
+    _reconnectTimer = Timer(const Duration(seconds: 5), () {
+      unawaited(_trySilentAutoReconnect());
+    });
+  }
+
+  Future<void> _trySilentAutoReconnect() async {
+    if (!mounted || _paired || _connecting || !_autoReconnectEnabled || _userInitiatedDisconnect) return;
+    _reconnectAttempts += 1;
+    final host = _hostCtrl.text.trim();
+    final port = int.tryParse(_portCtrl.text.trim()) ?? 48101;
+    final pin = _savedPin.length == 6 ? _savedPin : _pinDigits;
+    if (host.isNotEmpty && pin.length == 6) {
+      await _connectWithHostAndPin(host, port, pin, silent: true);
+    } else if (_hasCloudCreds) {
+      await _connectViaCloudRelay();
+    }
+    if (mounted && !_paired && !_userInitiatedDisconnect) {
+      _scheduleSilentReconnect();
     }
   }
 
@@ -628,14 +661,21 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         final map = jsonDecode(raw) as Map<String, dynamic>;
         setState(() {
           if ((map['host'] as String?)?.isNotEmpty == true) _hostCtrl.text = map['host'] as String;
+          if (map['wsPort'] is num) _portCtrl.text = '${(map['wsPort'] as num).toInt()}';
+          if (map['httpPort'] is num) _httpPortCtrl.text = '${(map['httpPort'] as num).toInt()}';
           _savedHostName = (map['hostName'] as String?) ?? '';
           _savedMacAddress = (map['macAddress'] as String?) ?? '';
+          _savedPin = (map['pin'] as String?) ?? '';
+          if (map['autoReconnect'] is bool) _autoReconnectEnabled = map['autoReconnect'] as bool;
           _cloudRelayUrl = (map['relayUrl'] as String?) ?? '';
           _cloudRoomId = (map['roomId'] as String?) ?? '';
           _cloudRoomSecret = (map['roomSecret'] as String?) ?? '';
         });
         if (map['darkMode'] is bool) widget.onDarkModeChanged(map['darkMode'] as bool);
         if (map['lang'] is String && (map['lang'] as String).isNotEmpty) widget.onLangChanged(map['lang'] as String);
+        if (_autoReconnectEnabled && !_paired && _savedPin.length == 6 && _hostCtrl.text.trim().isNotEmpty) {
+          unawaited(_trySilentAutoReconnect());
+        }
       }
     } catch (_) {}
   }
@@ -649,6 +689,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           'httpPort': int.tryParse(_httpPortCtrl.text.trim()) ?? 48102,
           'hostName': _hostName,
           'macAddress': _savedMacAddress,
+          'pin': _savedPin,
+          'autoReconnect': _autoReconnectEnabled,
           'relayUrl': _cloudRelayUrl,
           'roomId': _cloudRoomId,
           'roomSecret': _cloudRoomSecret,
@@ -1091,6 +1133,10 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         });
       }
       if (ok) {
+        _userInitiatedDisconnect = false;
+        _reconnectAttempts = 0;
+        _reconnectTimer?.cancel();
+        if (_pinDigits.length == 6) _savedPin = _pinDigits;
         unawaited(_persistSavedPc());
         _addActivity('Connected to $_hostName', 'Wi-Fi Direct session started');
         if (_bgServiceEnabled) {
@@ -1480,6 +1526,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     unawaited(_nativeChannel.invokeMethod('stopPhoneWebcam'));
     unawaited(_nativeChannel.invokeMethod('setForegroundService', {'enabled': false}));
     if (!mounted) return;
+    final wasPaired = _paired;
     setState(() {
       _connecting = false;
       _paired = false;
@@ -1490,9 +1537,14 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       _sessionToken = null;
       _qrHandled = false;
     });
+    if (wasPaired && _autoReconnectEnabled && !_userInitiatedDisconnect) {
+      _scheduleSilentReconnect();
+    }
   }
 
   Future<void> _disconnect() async {
+    _userInitiatedDisconnect = true;
+    _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
     _livePollTimer?.cancel();
     await _ws?.close();
@@ -1500,20 +1552,22 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     _handleSocketClosed();
   }
 
-  Future<void> _connectWithHostAndPin(String host, int port, String pin) async {
+  Future<void> _connectWithHostAndPin(String host, int port, String pin, {bool silent = false}) async {
     if (_connecting) return;
     if (host.isEmpty || pin.length < 6) {
-      _addActivity('Enter PC IP and 6-digit PIN', 'Tap Find PC to fill IP', snack: true, isError: true);
+      if (!silent) _addActivity('Enter PC IP and 6-digit PIN', 'Tap Find PC to fill IP', snack: true, isError: true);
       return;
     }
 
+    _userInitiatedDisconnect = false;
+    _savedPin = pin;
     setState(() => _connecting = true);
     await _refreshDeviceInfo();
 
     try {
       _heartbeatTimer?.cancel();
       await _ws?.close();
-      final socket = await WebSocket.connect('ws://$host:$port').timeout(const Duration(seconds: 4));
+      final socket = await WebSocket.connect('ws://$host:$port').timeout(Duration(seconds: silent ? 3 : 4));
       _ws = socket;
       _transportMode = 'LAN';
 
@@ -1555,7 +1609,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         await _connectViaCloudRelay();
         return;
       }
-      _addActivity('Cannot reach $host:$port', 'Check Wi-Fi & Firewall', snack: true, isError: true);
+      if (!silent) _addActivity('Cannot reach $host:$port', 'Check Wi-Fi & Firewall', snack: true, isError: true);
     }
   }
 
@@ -1664,7 +1718,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                   const Spacer(),
                   TextButton(
                     onPressed: _connecting ? null : _connectViaUsbCable,
-                    child: Text('USB Mode'),
+                    child: Text(_t('usb_mode')),
                   ),
                   if (_savedMacAddress.isNotEmpty)
                     TextButton(
@@ -2126,7 +2180,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           children: [
             Expanded(child: Text(_t('send_to_pc'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
             FilterChip(
-              label: Text(_vaultMode ? 'Vault 30s: On' : 'Vault 30s', style: TextStyle(fontSize: 11.5)),
+              label: Text(_vaultMode ? '${_t('vault_30s')}: On' : _t('vault_30s'), style: TextStyle(fontSize: 11.5)),
               selected: _vaultMode,
               onSelected: (v) => setState(() => _vaultMode = v),
               visualDensity: VisualDensity.compact,
@@ -2210,7 +2264,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         ),
         if (_snippets.isNotEmpty) ...[
           SizedBox(height: 16),
-          Text('Quick Snippets', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+          Text(_t('quick_snippets'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
           SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -2667,7 +2721,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 );
               },
               icon: Icon(Icons.grid_view_rounded, size: 16),
-              label: Text('Stream Deck'),
+              label: Text(_t('stream_deck')),
             ),
           ],
         ),
@@ -2703,7 +2757,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Focus Mode (Mute PC Popups)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: kText)),
+                    Text(_t('focus_mode'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: kText)),
                     Text('Silence phone toast alerts during games or slides', style: TextStyle(fontSize: 11.5, color: kSecondary)),
                   ],
                 ),
@@ -2724,7 +2778,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         // LIVE PC WINDOW / APP SWITCHER
         Row(
           children: [
-            Expanded(child: Text('Open PC Windows', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
+            Expanded(child: Text(_t('open_windows'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText))),
             TextButton(onPressed: () => _send('pc_windows_req', {}), child: Text('Refresh')),
           ],
         ),
@@ -2781,7 +2835,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Remote Desktop (AnyDesk)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+                    Text(_t('remote_desktop'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
                     Text('Multi-monitor, 20-30 FPS & live draw', style: TextStyle(fontSize: 11.5, color: kSecondary)),
                   ],
                 ),
@@ -2806,7 +2860,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 children: [
                   Icon(Icons.headphones_outlined, size: 19, color: kAccent),
                   SizedBox(width: 8),
-                  Text('Bidirectional Audio', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+                  Text(_t('bi_audio'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
                 ],
               ),
               SizedBox(height: 10),
@@ -2867,7 +2921,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Kairo Sync Folder', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+                    Text(_t('sync_folder'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
                     Text('Downloads/Kairo/Sync', style: TextStyle(fontSize: 11.5, color: kSecondary)),
                   ],
                 ),
@@ -3095,6 +3149,34 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                       'text': 'Connected to $_hostName',
                     });
                   }
+                },
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Row(
+            children: [
+              Icon(Icons.autorenew_rounded, size: 20, color: _autoReconnectEnabled ? kAccent : kSecondary),
+              SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_t('auto_reconnect'), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: kText)),
+                    Text(_t('auto_reconnect_sub'), style: TextStyle(fontSize: 11.5, color: kSecondary)),
+                  ],
+                ),
+              ),
+              Switch(
+                value: _autoReconnectEnabled,
+                activeThumbColor: kAccent,
+                onChanged: (v) {
+                  setState(() => _autoReconnectEnabled = v);
+                  unawaited(_persistSavedPc());
                 },
               ),
             ],

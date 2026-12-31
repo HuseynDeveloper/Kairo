@@ -661,6 +661,28 @@ test("Protocol Rev 7: Multi-Monitor, High-FPS Config, Auto-Sync, Previewer, Phon
     assert.equal(winMsg.type, "pc_windows");
     assert.ok(Array.isArray(winMsg.payload.items));
 
+    // 7. Settings: Notification App Filter (Blacklist) + Custom Download Dir + Persistent Files
+    await fetch(`http://127.0.0.1:${info.httpPort}/api/muted-apps`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "add", appName: "NoisyGame" }),
+    });
+    const beforeNotifs = host.state.recentNotifications.length;
+    sendEnc("notification", { app_name: "NoisyGame", title: "Buy gems!", body: "Sale" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.state.recentNotifications.length, beforeNotifs);
+
+    const customDir = path.join(tmpDir, "CustomDrops");
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, "existing.txt"), "persisted", "utf8");
+    const dirRes = await (await fetch(`http://127.0.0.1:${info.httpPort}/api/download-dir`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir: customDir }),
+    })).json();
+    assert.equal(dirRes.ok, true);
+    assert.ok(host.state.receivedFiles.some((f) => f.name === "existing.txt"));
+
     client.close();
   } finally {
     await host.stop();

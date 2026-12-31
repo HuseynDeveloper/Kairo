@@ -1579,6 +1579,10 @@ export function renderDashboardHtml({
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="10" x="4" y="4" rx="2"/><path d="M2 18h20"/></svg>
             <span class="nav-label-wrap"><span>Devices</span></span>
           </button>
+          <button type="button" class="nav-btn" data-tab="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="nav-label-wrap"><span>Settings</span></span>
+          </button>
         </nav>
 
         <div class="sidebar-actions">
@@ -2015,6 +2019,94 @@ export function renderDashboardHtml({
           </div>
         </div>
 
+        <!-- TAB 8: DEDICATED SETTINGS CENTER -->
+        <div class="view-body hidden" id="view-settings">
+          <div class="tab-pane">
+            <div class="sub-header">
+              <h3 class="section-title" id="title-set-general">General &amp; Appearance</h3>
+            </div>
+            <div class="macro-grid" style="margin-bottom:18px;">
+              <div class="macro-card">
+                <span style="font-size:12.5px;font-weight:500;">Theme</span>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="mini-pill" id="btn-set-light">Light</button>
+                  <button type="button" class="mini-pill" id="btn-set-dark">Dark</button>
+                </div>
+              </div>
+              <div class="macro-card">
+                <span style="font-size:12.5px;font-weight:500;">Language</span>
+                <select id="settings-lang-select" class="filter-input" style="flex:0 0 auto;width:140px;">
+                  ${SUPPORTED_LANGUAGES.map((l) => `<option value="${esc(l.code)}"${l.code === lang ? " selected" : ""}>${esc(l.name)}</option>`).join("")}
+                </select>
+              </div>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Start with Windows</span>
+                <input type="checkbox" id="chk-sys-autostart" />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Explorer Right-Click Send</span>
+                <input type="checkbox" id="chk-sys-ctx" />
+              </label>
+            </div>
+
+            <div class="sub-header">
+              <h3 class="section-title" id="title-set-storage">Storage &amp; Download Folder</h3>
+            </div>
+            <form class="macro-form" id="settings-dir-form" style="margin-top:0;margin-bottom:18px;">
+              <input type="text" id="settings-drop-dir" placeholder="Download folder path..." style="flex:1;min-width:220px;" />
+              <button type="button" class="secondary-btn" id="btn-pick-folder">Browse</button>
+              <button type="submit" class="primary-btn" id="btn-save-dir">Save</button>
+              <button type="button" class="secondary-btn" id="btn-set-open-folder">Open Folder</button>
+            </form>
+
+            <div class="sub-header">
+              <h3 class="section-title" id="title-set-notif">Notifications &amp; App Filter</h3>
+            </div>
+            <div class="macro-grid" style="margin-bottom:10px;">
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Auto-OTP 2FA Copy</span>
+                <input type="checkbox" id="chk-sys-otp" checked />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;" id="lbl-set-focus">Focus Mode (Mute Popups)</span>
+                <input type="checkbox" id="chk-set-focus" />
+              </label>
+            </div>
+            <form class="macro-form" id="muted-app-form" style="margin-top:0;margin-bottom:8px;">
+              <input type="text" id="muted-app-input" placeholder="Block app notifications (e.g. YouTube, Instagram)..." style="flex:1;" />
+              <button type="submit" class="secondary-btn">Mute App</button>
+            </form>
+            <div id="muted-apps-list" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:18px;"></div>
+
+            <div class="sub-header">
+              <h3 class="section-title" id="title-set-system">System &amp; Updates</h3>
+            </div>
+            <div class="macro-grid">
+              <div class="macro-card">
+                <div>
+                  <div style="font-size:12.5px;font-weight:600;">Windows Firewall</div>
+                  <div style="font-size:11px;color:var(--secondary);">Allow LAN ports 48100-48102</div>
+                </div>
+                <button type="button" class="secondary-btn" id="btn-set-firewall">Allow LAN</button>
+              </div>
+              <div class="macro-card">
+                <div>
+                  <div style="font-size:12.5px;font-weight:600;">USB Ultra-Fast Mode</div>
+                  <div style="font-size:11px;color:var(--secondary);" id="set-usb-meta">Standby</div>
+                </div>
+                <button type="button" class="secondary-btn" id="btn-set-usb">Enable USB</button>
+              </div>
+              <div class="macro-card">
+                <div>
+                  <div style="font-size:12.5px;font-weight:600;">Kairo v${esc(version)}</div>
+                  <div style="font-size:11px;color:var(--secondary);" id="set-update-meta">Open-Source · MIT License</div>
+                </div>
+                <button type="button" class="primary-btn" id="btn-set-update">Check Updates</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- DIAL NUMBER INLINE BAR -->
         <div class="inline-bar hidden" id="dial-bar">
           <input type="tel" id="dial-input" placeholder="+994..." />
@@ -2229,6 +2321,15 @@ export function renderDashboardHtml({
     const btnCheckUpdate = document.getElementById("btn-check-update");
     const snippetsListEl = document.getElementById("snippets-list");
     const p2pShortcutsBar = document.getElementById("p2p-shortcuts");
+    const settingsLangSelect = document.getElementById("settings-lang-select");
+    const chkSysAutostart = document.getElementById("chk-sys-autostart");
+    const chkSysCtx = document.getElementById("chk-sys-ctx");
+    const chkSysOtp = document.getElementById("chk-sys-otp");
+    const chkSetFocus = document.getElementById("chk-set-focus");
+    const settingsDropDirInput = document.getElementById("settings-drop-dir");
+    const mutedAppsListEl = document.getElementById("muted-apps-list");
+    const setUsbMeta = document.getElementById("set-usb-meta");
+    const setUpdateMeta = document.getElementById("set-update-meta");
     const btnPhoneUpload = document.getElementById("btn-phone-upload");
     const phoneUploadInput = document.getElementById("phone-upload-input");
     const btnPhoneMkdir = document.getElementById("btn-phone-mkdir");
@@ -2418,12 +2519,22 @@ export function renderDashboardHtml({
       setTabTxt("webcam", "webcam");
       setTabTxt("notes", "notes_macros");
       setTabTxt("devices", "devices");
+      setTabTxt("settings", "settings");
       const setIdTxt = (id, key) => { const e = document.getElementById(id); if (e) e.textContent = tr(key); };
       setIdTxt("title-remote-pc", "remote_pc");
       setIdTxt("title-webcam", "webcam");
       setIdTxt("title-automations", "automations");
       setIdTxt("title-sms", "sms_title");
       setIdTxt("btn-stop-remote-control", "stop_remote");
+      setIdTxt("title-set-general", "general_appearance");
+      setIdTxt("title-set-storage", "storage_folder");
+      setIdTxt("title-set-notif", "notif_filter");
+      setIdTxt("title-set-system", "system_health");
+      setIdTxt("btn-pick-folder", "browse_folder");
+      setIdTxt("btn-set-firewall", "allow_firewall");
+      setIdTxt("btn-set-update", "check_updates");
+      setIdTxt("lbl-set-focus", "focus_mode");
+      if (settingsLangSelect) settingsLangSelect.value = currentLang;
       btnRingPhone.querySelector("span").textContent = tr("ring_phone");
       btnLockPhone.querySelector("span").textContent = tr("lock_phone");
       btnTakePhoto.querySelector("span").textContent = tr("take_photo");
@@ -2511,10 +2622,13 @@ export function renderDashboardHtml({
       document.querySelectorAll(".nav-btn").forEach((b) => {
         b.classList.toggle("active", b.getAttribute("data-tab") === tab);
       });
-      ["overview", "photos", "files", "messages", "mirror", "remote-pc", "webcam", "notes", "devices"].forEach((t) => {
+      ["overview", "photos", "files", "messages", "mirror", "remote-pc", "webcam", "notes", "devices", "settings"].forEach((t) => {
         const el = document.getElementById("view-" + t);
         if (el) el.classList.toggle("hidden", t !== tab);
       });
+      if (tab === "settings") {
+        fetch("/api/system-settings").catch(() => {});
+      }
       if (tab === "messages" && lastState && (lastState.pairedCount || 0) > 0) {
         fetch("/api/sms-refresh", { method: "POST" });
       }
@@ -2575,11 +2689,15 @@ export function renderDashboardHtml({
                 '<button type="submit" class="text-link">Send</button>' +
                 "</form>"
               : "";
+          const muteBtn =
+            n.kind === "notification"
+              ? '<button type="button" class="text-link" style="font-size:11px;color:var(--secondary);" data-mute-app="' + esc(n.app_name) + '">Mute</button>'
+              : "";
           return (
             '<div class="act-row">' +
             '<div class="act-top">' +
             '<span class="act-app">' + iconForActivity(n.kind) + "<span>" + esc(n.app_name) + "</span></span>" +
-            '<span class="act-time">' + esc(fmtTime(n.ts)) + "</span>" +
+            '<span style="display:inline-flex;align-items:center;gap:8px;">' + muteBtn + '<span class="act-time">' + esc(fmtTime(n.ts)) + "</span></span>" +
             "</div>" +
             '<div class="act-body" title="' + esc(text) + '">' + esc(text) + "</div>" +
             replyHtml +
@@ -2587,6 +2705,16 @@ export function renderDashboardHtml({
           );
         })
         .join("");
+
+      container.querySelectorAll("[data-mute-app]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          fetch("/api/muted-apps", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "add", appName: btn.getAttribute("data-mute-app") }),
+          });
+        });
+      });
 
       container.querySelectorAll(".reply-form").forEach((form) => {
         form.addEventListener("submit", async (e) => {
@@ -2757,6 +2885,42 @@ export function renderDashboardHtml({
         remoteActiveText.textContent = "Remote desktop control active: " + st.remoteControlBy;
       } else {
         remoteActiveBanner.classList.add("hidden");
+      }
+
+      // Settings tab live bindings
+      if (st.systemSettings) {
+        if (chkSysAutostart) chkSysAutostart.checked = Boolean(st.systemSettings.autostart);
+        if (chkSysCtx) chkSysCtx.checked = Boolean(st.systemSettings.contextMenu);
+      }
+      if (chkSysOtp) chkSysOtp.checked = st.autoOtp !== false;
+      if (chkSetFocus && st.automations) chkSetFocus.checked = Boolean(st.automations.focusMode);
+      if (settingsDropDirInput && st.dropDir && document.activeElement !== settingsDropDirInput) {
+        settingsDropDirInput.value = st.dropDir;
+      }
+      if (setUsbMeta && st.usbBridge) {
+        setUsbMeta.textContent = st.usbBridge.active ? "Active (" + st.usbBridge.deviceCount + " USB device)" : "Standby (connect USB cable)";
+      }
+      if (setUpdateMeta && st.updateInfo) {
+        setUpdateMeta.textContent = st.updateInfo.hasUpdate ? "New version v" + st.updateInfo.latest + " available!" : "Up to date (v" + st.updateInfo.current + ")";
+      }
+      if (mutedAppsListEl) {
+        const muted = st.mutedNotificationApps || [];
+        if (muted.length === 0) {
+          mutedAppsListEl.innerHTML = '<span style="font-size:12px;color:var(--secondary);">No blocked apps. Click Mute on any notification or add one above.</span>';
+        } else {
+          mutedAppsListEl.innerHTML = muted
+            .map((a) => '<button type="button" class="mini-pill" data-unmute-app="' + esc(a) + '">' + esc(a) + " &times;</button>")
+            .join("");
+          mutedAppsListEl.querySelectorAll("[data-unmute-app]").forEach((b) => {
+            b.addEventListener("click", () => {
+              fetch("/api/muted-apps", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mode: "remove", appName: b.getAttribute("data-unmute-app") }),
+              });
+            });
+          });
+        }
       }
 
       // Automations checkboxes
@@ -3307,6 +3471,73 @@ export function renderDashboardHtml({
     document.querySelectorAll("[data-p2p-combo]").forEach((b) => {
       b.addEventListener("click", () => sendP2p("key_combo", { combo: b.getAttribute("data-p2p-combo") }));
     });
+
+    // Dedicated Settings tab actions
+    const setThemeFromSettings = (t) => {
+      applyTheme(t);
+      fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ theme: t }) });
+    };
+    const btnSetLight = document.getElementById("btn-set-light");
+    const btnSetDark = document.getElementById("btn-set-dark");
+    if (btnSetLight) btnSetLight.addEventListener("click", () => setThemeFromSettings("light"));
+    if (btnSetDark) btnSetDark.addEventListener("click", () => setThemeFromSettings("dark"));
+    if (settingsLangSelect) {
+      settingsLangSelect.addEventListener("change", () => {
+        currentLang = settingsLangSelect.value;
+        applyTranslations();
+        fetch("/api/prefs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lang: currentLang }) });
+      });
+    }
+    if (chkSysAutostart) {
+      chkSysAutostart.addEventListener("change", () => {
+        fetch("/api/system-settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ autostart: chkSysAutostart.checked }) });
+      });
+    }
+    if (chkSysCtx) {
+      chkSysCtx.addEventListener("change", () => {
+        fetch("/api/system-settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contextMenu: chkSysCtx.checked }) });
+      });
+    }
+    if (chkSysOtp) {
+      chkSysOtp.addEventListener("change", () => {
+        fetch("/api/system-settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ autoOtp: chkSysOtp.checked }) });
+      });
+    }
+    if (chkSetFocus) {
+      chkSetFocus.addEventListener("change", () => {
+        if (chkFocusMode) chkFocusMode.checked = chkSetFocus.checked;
+        pushAutomations();
+      });
+    }
+    const btnPickFolder = document.getElementById("btn-pick-folder");
+    if (btnPickFolder) btnPickFolder.addEventListener("click", () => fetch("/api/pick-folder", { method: "POST" }));
+    const settingsDirForm = document.getElementById("settings-dir-form");
+    if (settingsDirForm) {
+      settingsDirForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const dir = (settingsDropDirInput?.value || "").trim();
+        if (dir) fetch("/api/download-dir", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dir }) });
+      });
+    }
+    const btnSetOpenFolder = document.getElementById("btn-set-open-folder");
+    if (btnSetOpenFolder) btnSetOpenFolder.addEventListener("click", () => fetch("/api/open-drops", { method: "POST" }));
+    const mutedAppForm = document.getElementById("muted-app-form");
+    if (mutedAppForm) {
+      mutedAppForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const inp = document.getElementById("muted-app-input");
+        const val = (inp?.value || "").trim();
+        if (!val) return;
+        fetch("/api/muted-apps", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "add", appName: val }) });
+        inp.value = "";
+      });
+    }
+    const btnSetFirewall = document.getElementById("btn-set-firewall");
+    if (btnSetFirewall) btnSetFirewall.addEventListener("click", () => fetch("/api/allow-firewall", { method: "POST" }));
+    const btnSetUsb = document.getElementById("btn-set-usb");
+    if (btnSetUsb) btnSetUsb.addEventListener("click", () => fetch("/api/usb-connect", { method: "POST" }));
+    const btnSetUpdate = document.getElementById("btn-set-update");
+    if (btnSetUpdate) btnSetUpdate.addEventListener("click", () => fetch("/api/check-update"));
 
     function fileMatchesFilter(name) {
       const q = (filesSearch.value || "").trim().toLowerCase();

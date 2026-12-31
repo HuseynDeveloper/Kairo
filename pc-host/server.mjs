@@ -52,6 +52,11 @@ import {
   listOpenWindows,
   controlWindowByPid,
   isFullscreenFocusActive,
+  pickDownloadFolderDialog,
+  getSystemIntegrationStatus,
+  setSystemAutostart,
+  setExplorerContextMenu,
+  triggerFirewallAllow,
   stopInputHelper,
   listAudioSessions,
   setAppAudioVolume,
@@ -388,6 +393,10 @@ function loadOrCreateConfig(configPath, envRelayUrl) {
       lanEncryption: saved.automations?.lanEncryption !== false,
     },
     snippets: Array.isArray(saved.snippets) ? saved.snippets.slice(0, 30) : [],
+    customDropDir: typeof saved.customDropDir === "string" ? saved.customDropDir.trim().slice(0, 300) : "",
+    mutedNotificationApps: Array.isArray(saved.mutedNotificationApps)
+      ? saved.mutedNotificationApps.map((s) => String(s).trim().toLowerCase()).filter(Boolean).slice(0, 60)
+      : [],
     customMacros:
       Array.isArray(saved.customMacros) && saved.customMacros.length > 0
         ? saved.customMacros.slice(0, 24)
@@ -483,14 +492,26 @@ export function createMintuConnectHost(options = {}) {
   let currentPin = options.pin ?? generatePin(6);
   let stopped = false;
 
-  const dropDir = options.dropDir ?? path.join(os.homedir(), "Downloads", "Kairo");
-  const photoBackupDir = path.join(dropDir, "PhotoBackup");
-  const syncDir = path.join(dropDir, "Sync");
-  const sentDir = path.join(dropDir, ".sent");
-  fs.mkdirSync(dropDir, { recursive: true });
-  fs.mkdirSync(photoBackupDir, { recursive: true });
-  fs.mkdirSync(syncDir, { recursive: true });
-  fs.mkdirSync(sentDir, { recursive: true });
+  const defaultDropDir = path.join(os.homedir(), "Downloads", "Kairo");
+  let dropDir = options.dropDir ?? (cfg.customDropDir || defaultDropDir);
+  let photoBackupDir = path.join(dropDir, "PhotoBackup");
+  let syncDir = path.join(dropDir, "Sync");
+  let sentDir = path.join(dropDir, ".sent");
+  try {
+    fs.mkdirSync(dropDir, { recursive: true });
+    fs.mkdirSync(photoBackupDir, { recursive: true });
+    fs.mkdirSync(syncDir, { recursive: true });
+    fs.mkdirSync(sentDir, { recursive: true });
+  } catch {
+    dropDir = defaultDropDir;
+    photoBackupDir = path.join(dropDir, "PhotoBackup");
+    syncDir = path.join(dropDir, "Sync");
+    sentDir = path.join(dropDir, ".sent");
+    fs.mkdirSync(dropDir, { recursive: true });
+    fs.mkdirSync(photoBackupDir, { recursive: true });
+    fs.mkdirSync(syncDir, { recursive: true });
+    fs.mkdirSync(sentDir, { recursive: true });
+  }
 
   const deviceId = options.deviceId ?? cfg.deviceId;
   const hostName = options.hostName ?? os.hostname();
@@ -563,6 +584,7 @@ export function createMintuConnectHost(options = {}) {
     syncFolder: { enabled: cfg.automations.autoSyncFolder, path: syncDir, fileCount: 0, lastSyncTs: 0 },
     proximityLockAt: 0,
     usbBridge: { active: false, deviceCount: 0, adbFound: false },
+    systemSettings: { autostart: false, contextMenu: false },
     updateInfo: null,
     smsThreads: [],
     lastSmsStatus: null,
@@ -572,6 +594,47 @@ export function createMintuConnectHost(options = {}) {
     lastMediaAction: null,
     isRingingPc: false,
   };
+
+  function scanExistingReceivedFiles() {
+    const out = [];
+    try {
+      for (const name of fs.readdirSync(dropDir)) {
+        if (name.startsWith(".") || name === "PhotoBackup" || name === "Sync") continue;
+        const full = path.join(dropDir, name);
+        const st = fs.statSync(full);
+        if (!st.isFile()) continue;
+        out.push({ name, size: st.size, saved_path: full, ts: Math.round(st.mtimeMs) });
+      }
+      out.sort((a, b) => b.ts - a.ts);
+    } catch {}
+    state.receivedFiles = out.slice(0, 40);
+  }
+  scanExistingReceivedFiles();
+
+  function applyCustomDropDir(nextDir) {
+    const clean = String(nextDir || "").trim();
+    if (!clean) return false;
+    const resolved = path.resolve(clean);
+    try {
+      fs.mkdirSync(resolved, { recursive: true });
+      dropDir = resolved;
+      photoBackupDir = path.join(dropDir, "PhotoBackup");
+      syncDir = path.join(dropDir, "Sync");
+      sentDir = path.join(dropDir, ".sent");
+      fs.mkdirSync(photoBackupDir, { recursive: true });
+      fs.mkdirSync(syncDir, { recursive: true });
+      fs.mkdirSync(sentDir, { recursive: true });
+      cfg.customDropDir = dropDir;
+      state.syncFolder.path = syncDir;
+      saveConfig();
+      scanExistingReceivedFiles();
+      startSyncFolderWatcher();
+      pushSse();
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function sha256File(fullPath) {
     const hash = crypto.createHash("sha256");
@@ -955,6 +1018,9 @@ export function createMintuConnectHost(options = {}) {
       syncFolder: state.syncFolder,
       proximityLockAt: state.proximityLockAt,
       usbBridge: state.usbBridge,
+      systemSettings: state.systemSettings,
+      dropDir,
+      mutedNotificationApps: cfg.mutedNotificationApps,
       updateInfo: state.updateInfo,
       snippets: cfg.snippets,
       smsThreads: state.smsThreads.slice(0, 40),
@@ -1868,6 +1934,9 @@ export function createMintuConnectHost(options = {}) {
 
     if (type === "notification") {
       const appName = String(payload.app_name || "Phone").slice(0, 48);
+      if (cfg.mutedNotificationApps.includes(appName.trim().toLowerCase())) {
+        return;
+      }
       const title = String(payload.title || "").slice(0, 120);
       const body = String(payload.body || "").slice(0, 240);
       const key = String(payload.key || "").slice(0, 160);
@@ -3317,6 +3386,94 @@ export function createMintuConnectHost(options = {}) {
       return;
     }
 
+    // Settings: Custom Download Folder, Native Folder Picker, Muted Notification Apps, System Integration & Firewall
+    if (req.method === "GET" && urlPath === "/api/system-settings") {
+      if (enableSystemBridge) state.systemSettings = await getSystemIntegrationStatus();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, ...state.systemSettings, autoOtp: cfg.autoOtp, dropDir }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/system-settings") {
+      try {
+        const body = await readJson();
+        if (typeof body.autostart === "boolean" && enableSystemBridge) {
+          await setSystemAutostart(body.autostart);
+        }
+        if (typeof body.contextMenu === "boolean" && enableSystemBridge) {
+          await setExplorerContextMenu(body.contextMenu);
+        }
+        if (typeof body.autoOtp === "boolean") {
+          cfg.autoOtp = body.autoOtp;
+          saveConfig();
+        }
+        if (enableSystemBridge) state.systemSettings = await getSystemIntegrationStatus();
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ...state.systemSettings, autoOtp: cfg.autoOtp }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/pick-folder") {
+      const chosen = enableSystemBridge ? await pickDownloadFolderDialog(dropDir) : "";
+      if (chosen) applyCustomDropDir(chosen);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: Boolean(chosen), dropDir }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/download-dir") {
+      try {
+        const body = await readJson();
+        const ok = applyCustomDropDir(body.dir);
+        res.writeHead(ok ? 200 : 400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok, dropDir }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/muted-apps") {
+      try {
+        const body = await readJson();
+        const mode = String(body.mode || "add");
+        const appName = String(body.appName || "").trim().toLowerCase().slice(0, 64);
+        if (appName) {
+          if (mode === "add") {
+            if (!cfg.mutedNotificationApps.includes(appName)) {
+              cfg.mutedNotificationApps.push(appName);
+              if (cfg.mutedNotificationApps.length > 60) cfg.mutedNotificationApps.length = 60;
+            }
+          } else if (mode === "remove") {
+            cfg.mutedNotificationApps = cfg.mutedNotificationApps.filter((a) => a !== appName);
+          }
+          saveConfig();
+          pushSse();
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, mutedNotificationApps: cfg.mutedNotificationApps }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/allow-firewall") {
+      const ok = enableSystemBridge ? triggerFirewallAllow() : true;
+      addActivity("Security", "Requested Windows Firewall LAN rule");
+      pushSse();
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok }));
+      return;
+    }
+
     // GitHub Releases Auto-Update Checker (non-blocking, privacy-clean)
     if (req.method === "GET" && urlPath === "/api/check-update") {
       try {
@@ -3739,6 +3896,7 @@ export function createMintuConnectHost(options = {}) {
               startSyncFolderWatcher();
               if (enableSystemBridge) {
                 listPcMonitors().then((m) => { state.monitors = m; });
+                getSystemIntegrationStatus().then((s) => { state.systemSettings = s; pushSse(); });
                 refreshUsbTunnel();
                 usbPollTimer = setInterval(refreshUsbTunnel, 12000);
               }

@@ -1418,3 +1418,109 @@ Write-Output $st
   cachedFocusCheck = { busy, ts: Date.now() };
   return busy;
 }
+
+/** Opens a native Windows folder browser dialog to select a custom Kairo download directory. */
+export async function pickDownloadFolderDialog(initialDir = "") {
+  if (process.platform !== "win32") return "";
+  const b64Init = Buffer.from(String(initialDir || ""), "utf8").toString("base64");
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Select Kairo Download Folder'
+$init = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Init}'))
+if ($init -and (Test-Path $init)) { $dlg.SelectedPath = $init }
+$res = $dlg.ShowDialog()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($dlg.SelectedPath))
+}
+`;
+  const res = await runEncodedPs(ps, 120000);
+  const raw = res.stdout.trim();
+  if (!res.ok || !raw) return "";
+  try {
+    return Buffer.from(raw, "base64").toString("utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function runRegCommand(args) {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32") {
+      resolve(false);
+      return;
+    }
+    execFile("reg.exe", args, { timeout: 3000, windowsHide: true }, (err) => resolve(!err));
+  });
+}
+
+export async function getSystemIntegrationStatus() {
+  if (process.platform !== "win32") return { autostart: false, contextMenu: false };
+  const [autostart, contextMenu] = await Promise.all([
+    runRegCommand(["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "Kairo"]),
+    runRegCommand(["query", "HKCU\\Software\\Classes\\*\\shell\\KairoSend"]),
+  ]);
+  return { autostart, contextMenu };
+}
+
+export async function setSystemAutostart(enable) {
+  if (process.platform !== "win32") return false;
+  if (!enable) {
+    return runRegCommand(["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "Kairo", "/f"]);
+  }
+  const exe = findKairoExe();
+  if (!exe) return false;
+  return runRegCommand([
+    "add",
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+    "/v",
+    "Kairo",
+    "/t",
+    "REG_SZ",
+    "/d",
+    `"${exe}"`,
+    "/f",
+  ]);
+}
+
+export async function setExplorerContextMenu(enable) {
+  if (process.platform !== "win32") return false;
+  if (!enable) {
+    return runRegCommand(["delete", "HKCU\\Software\\Classes\\*\\shell\\KairoSend", "/f"]);
+  }
+  const exe = findKairoExe();
+  if (!exe) return false;
+  const ok1 = await runRegCommand([
+    "add",
+    "HKCU\\Software\\Classes\\*\\shell\\KairoSend",
+    "/ve",
+    "/t",
+    "REG_SZ",
+    "/d",
+    "Send to Phone (Kairo)",
+    "/f",
+  ]);
+  const ok2 = await runRegCommand([
+    "add",
+    "HKCU\\Software\\Classes\\*\\shell\\KairoSend\\command",
+    "/ve",
+    "/t",
+    "REG_SZ",
+    "/d",
+    `"${exe}" --send-file "%1"`,
+    "/f",
+  ]);
+  return ok1 && ok2;
+}
+
+export function triggerFirewallAllow() {
+  if (process.platform !== "win32") return false;
+  const psCmd =
+    "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command \"netsh advfirewall firewall delete rule name=\\\"Kairo LAN TCP\\\" 2>$null; netsh advfirewall firewall delete rule name=\\\"Kairo LAN UDP\\\" 2>$null; netsh advfirewall firewall add rule name=\\\"Kairo LAN TCP\\\" dir=in action=allow protocol=TCP localport=48101,48102 profile=private,domain; netsh advfirewall firewall add rule name=\\\"Kairo LAN UDP\\\" dir=in action=allow protocol=UDP localport=48100 profile=private,domain\"'";
+  spawn("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", psCmd], {
+    stdio: "ignore",
+    windowsHide: true,
+    detached: true,
+  }).unref();
+  return true;
+}

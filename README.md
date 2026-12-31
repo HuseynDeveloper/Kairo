@@ -21,6 +21,7 @@
 <p align="center">
   <strong>Official Website:</strong> <a href="https://kairobridge.pages.dev">https://kairobridge.pages.dev</a> &nbsp;|&nbsp;
   <a href="https://github.com/HuseynDeveloper/Kairo/releases/latest">Download v1.2.0</a> &nbsp;|&nbsp;
+  <a href="https://buy.polar.sh/polar_cl_2SJQHejfoYWTWvDrAV0KkDpIc6B6d3pOP2qPq4H155b">Support Kairo</a> &nbsp;|&nbsp;
   <a href="PRIVACY_POLICY.md">Privacy Policy</a>
 </p>
 

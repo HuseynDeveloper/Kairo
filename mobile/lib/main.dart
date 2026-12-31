@@ -339,6 +339,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
 
   String _remotePcDeviceId = '';
   bool _lanE2eActive = false;
+  bool _camSending = false;
+  bool _mirrorSending = false;
   final ValueNotifier<Uint8List?> _pcRemoteFrame = ValueNotifier<Uint8List?>(null);
 
   String _deviceModel = 'Android Phone';
@@ -483,10 +485,16 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
           _addActivity('No text detected in photo', 'Try clearer lighting', snack: true, isError: true);
         }
       } else if (call.method == 'onScreenFrame' && _paired) {
+        if (_mirrorSending) return;
         final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
         final b64 = (args['jpg_b64'] as String?) ?? '';
         if (b64.isNotEmpty) {
-          await _send('screen_frame', {'jpg_b64': b64});
+          _mirrorSending = true;
+          try {
+            await _send('screen_frame', {'jpg_b64': b64});
+          } finally {
+            _mirrorSending = false;
+          }
         }
       } else if (call.method == 'onScreenMirrorStopped') {
         if (mounted) setState(() => _mirroringScreen = false);
@@ -495,10 +503,16 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
         final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
         await _handleSharedPayload(args);
       } else if (call.method == 'onCamFrame' && _paired) {
+        if (_camSending) return;
         final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
         final b64 = (args['jpg_b64'] as String?) ?? '';
         if (b64.isNotEmpty) {
-          await _send('cam_frame', {'jpg_b64': b64});
+          _camSending = true;
+          try {
+            await _send('cam_frame', {'jpg_b64': b64});
+          } finally {
+            _camSending = false;
+          }
         }
       }
     });
@@ -623,6 +637,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       if (res != null && _paired) {
         await _send('phone_files_list', {
           'dir': res['dir'] ?? dir,
+          'parent': res['parent'] ?? '',
           'total': res['total'] ?? 0,
           'items': res['items'] ?? [],
         });
@@ -1150,8 +1165,16 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     } else if (type == 'sms_send') {
       final addr = (payload['address'] as String?) ?? '';
       final body = (payload['body'] as String?) ?? '';
-      final ok = await _nativeChannel.invokeMethod<bool>('sendSms', {'address': addr, 'body': body}) ?? false;
-      await _send('sms_send_ack', {'address': addr, 'ok': ok});
+      final res = await _nativeChannel.invokeMethod<dynamic>('sendSms', {'address': addr, 'body': body});
+      bool ok = false;
+      String err = '';
+      if (res is Map) {
+        ok = res['ok'] == true;
+        err = (res['error'] as String?) ?? '';
+      } else if (res is bool) {
+        ok = res;
+      }
+      await _send('sms_send_ack', {'address': addr, 'ok': ok, 'error': err});
     } else if (type == 'find_ack' || type == 'security_ack') {
       _addActivity('PC Action: ${payload['action']}', 'Executed', snack: true);
     } else if (type == 'disconnected') {
@@ -3083,7 +3106,9 @@ class _FullScreenPcRemotePage extends StatefulWidget {
 class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
   bool _rightClickMode = false;
   bool _showKbd = false;
+  int _lastMoveMs = 0;
   final _kbdCtrl = TextEditingController();
+  final _imgKey = GlobalKey();
 
   @override
   void dispose() {
@@ -3181,29 +3206,46 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
                         ],
                       );
                     }
-                    return LayoutBuilder(
-                      builder: (c, box) {
+                    return Builder(
+                      builder: (c) {
+                        Offset normOf(Offset local) {
+                          final rb = _imgKey.currentContext?.findRenderObject() as RenderBox?;
+                          final sz = rb?.size ?? const Size(1, 1);
+                          return Offset(
+                            (local.dx / (sz.width <= 0 ? 1 : sz.width)).clamp(0.0, 1.0),
+                            (local.dy / (sz.height <= 0 ? 1 : sz.height)).clamp(0.0, 1.0),
+                          );
+                        }
                         return GestureDetector(
                           onTapUp: (d) {
-                            final nx = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
-                            final ny = (d.localPosition.dy / box.maxHeight).clamp(0.0, 1.0);
+                            final pt = normOf(d.localPosition);
                             widget.onSend('pc_remote_click_norm', {
-                              'x': nx,
-                              'y': ny,
+                              'x': pt.dx,
+                              'y': pt.dy,
                               'button': _rightClickMode ? 'right' : 'left',
                             });
                           },
                           onDoubleTapDown: (d) {
-                            final nx = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
-                            final ny = (d.localPosition.dy / box.maxHeight).clamp(0.0, 1.0);
-                            widget.onSend('pc_remote_click_norm', {'x': nx, 'y': ny, 'button': 'double'});
+                            final pt = normOf(d.localPosition);
+                            widget.onSend('pc_remote_click_norm', {'x': pt.dx, 'y': pt.dy, 'button': 'double'});
                           },
                           onLongPressStart: (d) {
-                            final nx = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
-                            final ny = (d.localPosition.dy / box.maxHeight).clamp(0.0, 1.0);
-                            widget.onSend('pc_remote_click_norm', {'x': nx, 'y': ny, 'button': 'right'});
+                            final pt = normOf(d.localPosition);
+                            widget.onSend('pc_remote_click_norm', {'x': pt.dx, 'y': pt.dy, 'button': 'right'});
                           },
-                          child: Image.memory(bytes, gaplessPlayback: true, fit: BoxFit.contain),
+                          onPanUpdate: (d) {
+                            final now = DateTime.now().millisecondsSinceEpoch;
+                            if (now - _lastMoveMs < 60) return;
+                            _lastMoveMs = now;
+                            final pt = normOf(d.localPosition);
+                            widget.onSend('pc_remote_move_norm', {'x': pt.dx, 'y': pt.dy});
+                          },
+                          child: Image.memory(
+                            bytes,
+                            key: _imgKey,
+                            gaplessPlayback: true,
+                            fit: BoxFit.contain,
+                          ),
                         );
                       },
                     );

@@ -485,6 +485,7 @@ export function createMintuConnectHost(options = {}) {
     phonePhotos: [],
     phonePhotosTotal: 0,
     phoneFilesDir: "Download",
+    phoneFilesParent: "",
     phoneFiles: [],
     phoneFilesTotal: 0,
     phoneTelemetry: null,
@@ -493,6 +494,7 @@ export function createMintuConnectHost(options = {}) {
     webcamActive: false,
     webcamSeq: 0,
     smsThreads: [],
+    lastSmsStatus: null,
     remoteControlBy: "",
     p2p: { connected: false, hostName: "", host: "", frameSeq: 0, discovered: [] },
     lastHeartbeat: null,
@@ -518,11 +520,14 @@ export function createMintuConnectHost(options = {}) {
               remoteViewers.delete(p);
               continue;
             }
+            if (p !== cloudPeerId && typeof p.writableLength === "number" && p.writableLength > 128 * 1024) {
+              continue;
+            }
             sendToPeer(p, "pc_remote_frame", { jpg_b64: jpgB64, ts });
           }
           if (remoteViewers.size === 0) stopScreenStream();
         },
-        { maxWidth: 1024, quality: 54, intervalMs: 180 }
+        { maxWidth: 854, quality: 48, intervalMs: 140 }
       );
     }
   }
@@ -716,7 +721,8 @@ export function createMintuConnectHost(options = {}) {
       phonePhotos: state.phonePhotos.slice(0, 24),
       phonePhotosTotal: state.phonePhotosTotal,
       phoneFilesDir: state.phoneFilesDir,
-      phoneFiles: state.phoneFiles.slice(0, 80),
+      phoneFilesParent: state.phoneFilesParent,
+      phoneFiles: state.phoneFiles.slice(0, 120),
       phoneFilesTotal: state.phoneFilesTotal,
       phoneTelemetry: state.phoneTelemetry,
       screenMirrorActive: state.screenMirrorActive,
@@ -724,6 +730,7 @@ export function createMintuConnectHost(options = {}) {
       webcamActive: state.webcamActive,
       webcamSeq: state.webcamSeq,
       smsThreads: state.smsThreads.slice(0, 40),
+      lastSmsStatus: state.lastSmsStatus,
       remoteControlBy: state.remoteControlBy,
       p2p: state.p2p,
       automations: cfg.automations,
@@ -1156,8 +1163,9 @@ export function createMintuConnectHost(options = {}) {
     }
 
     if (type === "phone_files_list") {
-      const items = Array.isArray(payload.items) ? payload.items.slice(0, 80) : [];
-      state.phoneFilesDir = String(payload.dir || "Download").slice(0, 120);
+      const items = Array.isArray(payload.items) ? payload.items.slice(0, 120) : [];
+      state.phoneFilesDir = String(payload.dir || "Download").slice(0, 240);
+      state.phoneFilesParent = String(payload.parent || "").slice(0, 240);
       state.phoneFiles = items.map((f) => ({
         name: String(f.name || "").slice(0, 140),
         path: String(f.path || "").slice(0, 260),
@@ -1365,6 +1373,7 @@ export function createMintuConnectHost(options = {}) {
       const jpgB64 = typeof payload.jpg_b64 === "string" ? payload.jpg_b64 : "";
       if (jpgB64 && jpgB64.length < 900000) {
         const buf = Buffer.from(jpgB64, "base64");
+        const wasActive = state.webcamActive;
         latestCamJpeg = buf;
         state.webcamActive = true;
         state.webcamSeq += 1;
@@ -1381,7 +1390,7 @@ export function createMintuConnectHost(options = {}) {
             mjpegClients.delete(res);
           }
         }
-        if (state.webcamSeq % 3 === 1) pushSse();
+        if (!wasActive) pushSse();
       }
       return;
     }
@@ -1408,8 +1417,17 @@ export function createMintuConnectHost(options = {}) {
     }
 
     if (type === "sms_send_ack") {
-      addActivity("SMS", payload.ok ? `Sent SMS to ${payload.address || ""}` : "SMS failed");
+      const ok = Boolean(payload.ok);
+      const addr = String(payload.address || "").slice(0, 48);
+      const err = String(payload.error || "").slice(0, 140);
+      state.lastSmsStatus = { ok, address: addr, error: err, ts: Date.now() };
+      addActivity("SMS", ok ? `Sent SMS to ${addr}` : `SMS failed${err ? ": " + err : ""}`);
       pushSse();
+      if (ok) {
+        setTimeout(() => {
+          sendToPeer(peer, "sms_threads_req", { limit: 30 });
+        }, 1500);
+      }
       return;
     }
 
@@ -2232,7 +2250,9 @@ export function createMintuConnectHost(options = {}) {
     if (req.method === "POST" && urlPath === "/api/browse-phone") {
       try {
         const body = await readJson();
-        sendToActiveOrAll("phone_ls_req", { dir: String(body.dir || "Download").slice(0, 120) }, false);
+        const rawDir = String(body.dir || "Download").replace(/\\/g, "/").trim().slice(0, 240);
+        const safeDir = rawDir.includes("..") ? "Download" : rawDir;
+        sendToActiveOrAll("phone_ls_req", { dir: safeDir }, false);
         res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
       } catch {

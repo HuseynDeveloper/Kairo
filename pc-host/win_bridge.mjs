@@ -2,6 +2,24 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const BRIDGE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function findKairoExe() {
+  const candidates = [
+    process.env.KAIRO_EXE_PATH,
+    path.resolve(BRIDGE_DIR, "..", "Kairo.exe"),
+    path.resolve(BRIDGE_DIR, "..", "release", "Kairo.exe"),
+    path.resolve(BRIDGE_DIR, "..", "..", "release", "Kairo.exe"),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return null;
+}
 
 const VK_MAP = {
   play_pause: 0xb3,
@@ -198,14 +216,23 @@ export function sendNormalizedMouseClick(xPct, yPct, button = "left") {
 
 let screenStreamProc = null;
 
-/** Starts a single persistent .NET screen-capture loop emitting JPEG frames (~5 FPS) for AnyDesk-style Remote Desktop. */
-export function startScreenStream(onFrame, { maxWidth = 1024, quality = 55, intervalMs = 180 } = {}) {
+/** Starts a native Win32 GDI+ screen-capture stream (~7-8 FPS, zero PowerShell/AMSI) for AnyDesk-style Remote Desktop. */
+export function startScreenStream(onFrame, { maxWidth = 854, quality = 48, intervalMs = 140 } = {}) {
   stopScreenStream();
   if (process.platform !== "win32") return false;
   const w = Math.max(480, Math.min(1440, Math.round(maxWidth)));
-  const q = Math.max(30, Math.min(82, Math.round(quality)));
-  const delay = Math.max(120, Math.min(1000, Math.round(intervalMs)));
-  const ps = `
+  const q = Math.max(30, Math.min(85, Math.round(quality)));
+  const delay = Math.max(80, Math.min(1000, Math.round(intervalMs)));
+
+  const kairoExe = findKairoExe();
+  let child;
+  if (kairoExe) {
+    child = spawn(kairoExe, ["--capture-stream", String(w), String(q), String(delay)], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+  } else {
+    const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
@@ -236,12 +263,13 @@ while ($true) {
   Start-Sleep -Milliseconds ${delay}
 }
 `;
-  const encoded = Buffer.from(ps, "utf16le").toString("base64");
-  const child = spawn(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
-    { stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
-  );
+    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+      { stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
+    );
+  }
   screenStreamProc = child;
   let lineBuf = "";
   child.stdout.on("data", (chunk) => {
@@ -426,6 +454,21 @@ export async function capturePcScreenJpeg(maxWidth = 1120, quality = 62) {
   if (process.platform !== "win32") return null;
   const w = Math.max(480, Math.min(1600, Math.round(maxWidth)));
   const q = Math.max(30, Math.min(85, Math.round(quality)));
+  const kairoExe = findKairoExe();
+  if (kairoExe) {
+    const nativeB64 = await new Promise((resolve) => {
+      execFile(
+        kairoExe,
+        ["--capture-frame", String(w), String(q)],
+        { timeout: 4000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+        (err, stdout) => {
+          const b64 = String(stdout || "").trim();
+          resolve(!err && b64.length > 100 ? b64 : null);
+        }
+      );
+    });
+    if (nativeB64) return nativeB64;
+  }
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

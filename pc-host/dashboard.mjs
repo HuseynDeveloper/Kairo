@@ -1305,13 +1305,73 @@ export function renderDashboardHtml({
   }
 
   .macro-form input, .macro-form select {
-    padding: 6px 9px;
+    padding: 7px 10px;
+    height: 36px;
     border: 1px solid var(--line);
     border-radius: 6px;
     background: var(--elevated);
     color: var(--text);
     font-family: inherit;
+    font-size: 13px;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .macro-form input:focus, .macro-form select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .path-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 12px;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--sidebar);
     font-size: 12.5px;
+    flex-wrap: wrap;
+  }
+
+  .crumb-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+  }
+
+  .crumb-btn:hover {
+    background: var(--hover-bg);
+  }
+
+  .file-row.folder-row {
+    cursor: pointer;
+  }
+
+  .file-row.folder-row:hover {
+    background: var(--hover-bg);
+  }
+
+  .sms-status-line {
+    font-size: 12px;
+    margin-bottom: 10px;
+    color: var(--secondary);
+  }
+
+  .sms-status-line.ok {
+    color: var(--connected);
+  }
+
+  .sms-status-line.err {
+    color: #DC2626;
   }
 
   /* QR Modal */
@@ -1595,6 +1655,9 @@ export function renderDashboardHtml({
               <button type="button" class="dir-chip" data-dir="Documents">Documents</button>
               <button type="button" class="dir-chip" data-dir="Pictures">Pictures</button>
             </div>
+            <div class="path-bar" id="phone-path-bar">
+              <span style="color:var(--secondary);">Download</span>
+            </div>
             <div id="phone-files-list">
               <p class="empty-line">Connect your phone to browse storage folders.</p>
             </div>
@@ -1608,11 +1671,12 @@ export function renderDashboardHtml({
               <h3 class="section-title" id="title-sms">SMS Messages</h3>
               <button type="button" class="secondary-btn" id="btn-sms-refresh" disabled>Refresh SMS</button>
             </div>
-            <form class="macro-form" id="sms-send-form" style="margin-top:0;margin-bottom:12px;">
-              <input type="tel" id="sms-addr" placeholder="Phone number (+994...)" style="width:170px;" />
-              <input type="text" id="sms-body" placeholder="Type SMS message..." style="flex:1;" />
+            <form class="macro-form" id="sms-send-form" style="margin-top:0;margin-bottom:8px;">
+              <input type="text" inputmode="tel" autocomplete="off" id="sms-addr" placeholder="Phone number (+994...)" style="width:190px;min-width:160px;" />
+              <input type="text" autocomplete="off" id="sms-body" placeholder="Type SMS message..." style="flex:1;min-width:180px;" />
               <button type="submit" class="primary-btn" id="btn-sms-send" disabled>Send SMS</button>
             </form>
+            <div class="sms-status-line hidden" id="sms-status"></div>
             <div id="sms-list" style="margin-bottom:18px;">
               <p class="empty-line">Grant SMS permission on your phone and click Refresh SMS.</p>
             </div>
@@ -1927,7 +1991,11 @@ export function renderDashboardHtml({
     const btnStopRemoteControl = document.getElementById("btn-stop-remote-control");
     const btnSmsRefresh = document.getElementById("btn-sms-refresh");
     const btnSmsSend = document.getElementById("btn-sms-send");
+    const smsAddrInput = document.getElementById("sms-addr");
+    const smsBodyInput = document.getElementById("sms-body");
+    const smsStatusEl = document.getElementById("sms-status");
     const smsListEl = document.getElementById("sms-list");
+    const phonePathBar = document.getElementById("phone-path-bar");
     const btnPhoneBack = document.getElementById("btn-phone-back");
     const btnPhoneHome = document.getElementById("btn-phone-home");
     const btnPhoneRecents = document.getElementById("btn-phone-recents");
@@ -1962,8 +2030,28 @@ export function renderDashboardHtml({
     let lastMirrorSeq = 0;
     let lastP2pSeq = 0;
     let lastWebcamActive = false;
+    let webcamPullTimer = null;
+    let lastSmsStatusTs = 0;
     let currentRinger = "normal";
     let webcamFacing = "back";
+
+    function scheduleWebcamPull(delayMs) {
+      if (webcamPullTimer) {
+        clearTimeout(webcamPullTimer);
+        webcamPullTimer = null;
+      }
+      if (!lastWebcamActive) return;
+      webcamPullTimer = setTimeout(() => {
+        if (!lastWebcamActive) return;
+        webcamImg.src = "/api/phone-cam.jpg?t=" + Date.now();
+      }, delayMs);
+    }
+    webcamImg.addEventListener("load", () => {
+      if (lastWebcamActive) scheduleWebcamPull(45);
+    });
+    webcamImg.addEventListener("error", () => {
+      if (lastWebcamActive) scheduleWebcamPull(240);
+    });
 
     function tr(key) {
       return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -2084,6 +2172,16 @@ export function renderDashboardHtml({
         const el = document.getElementById("view-" + t);
         if (el) el.classList.toggle("hidden", t !== tab);
       });
+      if (tab === "messages" && lastState && (lastState.pairedCount || 0) > 0) {
+        fetch("/api/sms-refresh", { method: "POST" });
+      }
+      if (tab === "files" && lastState && (lastState.pairedCount || 0) > 0 && (!lastState.phoneFiles || lastState.phoneFiles.length === 0)) {
+        fetch("/api/browse-phone", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dir: lastState.phoneFilesDir || "Download" }),
+        });
+      }
     }
 
     document.querySelectorAll(".nav-btn").forEach((b) => {
@@ -2298,33 +2396,61 @@ export function renderDashboardHtml({
         chkBatFull.checked = Boolean(st.automations.batteryFullAlert);
       }
 
-      // SMS list
+      // SMS status feedback
+      if (st.lastSmsStatus && st.lastSmsStatus.ts && st.lastSmsStatus.ts !== lastSmsStatusTs) {
+        lastSmsStatusTs = st.lastSmsStatus.ts;
+        smsStatusEl.classList.remove("hidden", "ok", "err");
+        if (st.lastSmsStatus.ok) {
+          smsStatusEl.classList.add("ok");
+          smsStatusEl.textContent = "SMS sent to " + (st.lastSmsStatus.address || "");
+        } else {
+          smsStatusEl.classList.add("err");
+          smsStatusEl.textContent = "SMS failed" + (st.lastSmsStatus.error ? ": " + st.lastSmsStatus.error : " (check SIM & SMS permission)");
+        }
+      }
+
+      // SMS list (clickable rows fill phone number)
       const sms = st.smsThreads || [];
       if (sms.length > 0) {
         smsListEl.innerHTML = sms
           .map(
             (s) =>
-              '<div class="act-row"><div class="act-top"><span class="act-app"><span>' +
+              '<div class="act-row" style="cursor:pointer;" data-sms-pick="' + esc(s.address) + '">' +
+              '<div class="act-top"><span class="act-app"><span>' +
               esc(s.name || s.address) +
-              '</span></span><span class="act-time">' +
+              (s.name && s.name !== s.address ? ' <span style="color:var(--secondary);font-weight:400;">(' + esc(s.address) + ')</span>' : "") +
+              '</span></span><span style="display:inline-flex;align-items:center;gap:10px;"><button type="button" class="text-link" data-sms-fill="' + esc(s.address) + '">Reply</button><span class="act-time">' +
               esc(fmtTime(s.date_ts)) +
-              '</span></div><div class="act-body">' +
+              '</span></span></div><div class="act-body">' +
               esc(s.body) +
               "</div></div>"
           )
           .join("");
+        smsListEl.querySelectorAll("[data-sms-pick]").forEach((row) => {
+          row.addEventListener("click", () => {
+            const addr = row.getAttribute("data-sms-pick") || "";
+            if (addr) {
+              smsAddrInput.value = addr;
+              smsBodyInput.focus();
+            }
+          });
+        });
       }
 
-      // Wireless Phone Webcam MJPEG
+      // Wireless Phone Webcam (zero-lag onload-chained fresh JPEG loop in WebView2; /api/phone-cam.mjpeg remains live for OBS)
       if (st.webcamActive && !lastWebcamActive) {
         lastWebcamActive = true;
         webcamEmpty.classList.add("hidden");
         webcamImg.classList.remove("hidden");
-        webcamImg.src = "/api/phone-cam.mjpeg?t=" + Date.now();
+        webcamImg.src = "/api/phone-cam.jpg?t=" + Date.now();
       } else if (!st.webcamActive && lastWebcamActive) {
         lastWebcamActive = false;
+        if (webcamPullTimer) {
+          clearTimeout(webcamPullTimer);
+          webcamPullTimer = null;
+        }
         webcamImg.classList.add("hidden");
-        webcamImg.src = "";
+        webcamImg.removeAttribute("src");
         webcamEmpty.classList.remove("hidden");
       }
 
@@ -2524,31 +2650,74 @@ export function renderDashboardHtml({
         });
       }
 
-      // Phone Files browser
+      // Phone Files browser (with nested subfolder navigation + breadcrumb + Up button)
       const pFiles = st.phoneFiles || [];
+      const curDir = st.phoneFilesDir || "Download";
+      const curRoot = curDir.split("/")[0];
+      const curParent = st.phoneFilesParent || (curDir.includes("/") ? curDir.slice(0, curDir.lastIndexOf("/")) : "");
       document.querySelectorAll(".dir-chip").forEach((c) => {
-        c.classList.toggle("active", c.getAttribute("data-dir") === st.phoneFilesDir);
+        c.classList.toggle("active", c.getAttribute("data-dir") === curRoot);
       });
+      if (phonePathBar) {
+        const segs = curDir.split("/").filter(Boolean);
+        let acc = "";
+        const crumbHtml = segs
+          .map((seg, i) => {
+            acc = acc ? acc + "/" + seg : seg;
+            return (
+              (i > 0 ? '<span style="color:var(--secondary);">/</span>' : "") +
+              '<button type="button" class="crumb-btn" data-open-dir="' + esc(acc) + '">' + esc(seg) + "</button>"
+            );
+          })
+          .join("");
+        phonePathBar.innerHTML =
+          (curParent
+            ? '<button type="button" class="secondary-btn" style="height:26px;padding:0 9px;font-size:12px;" data-open-dir="' + esc(curParent) + '">&larr; Up</button>'
+            : "") + crumbHtml;
+        phonePathBar.querySelectorAll("[data-open-dir]").forEach((b) => {
+          b.addEventListener("click", () => {
+            fetch("/api/browse-phone", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ dir: b.getAttribute("data-open-dir") }),
+            });
+          });
+        });
+      }
       if (!isOnline) {
         phoneFilesList.innerHTML = '<p class="empty-line">Connect your phone to browse storage folders.</p>';
       } else if (pFiles.length === 0) {
         phoneFilesList.innerHTML = '<p class="empty-line">Folder is empty or storage permission not granted.</p>';
       } else {
+        const folderSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+        const fileSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/></svg>';
         phoneFilesList.innerHTML = pFiles
           .map(
             (f) =>
-              '<div class="file-row">' +
-              '<div class="file-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/></svg></div>' +
+              '<div class="file-row' + (f.is_dir ? " folder-row" : "") + '"' + (f.is_dir ? ' data-open-dir="' + esc(f.path) + '"' : "") + '>' +
+              '<div class="file-icon">' + (f.is_dir ? folderSvg : fileSvg) + "</div>" +
               '<div class="file-info">' +
               '<div class="file-name" title="' + esc(f.name) + '">' + esc(f.name) + "</div>" +
               '<div class="file-meta">' + (f.is_dir ? "Folder" : esc(fmtSize(f.size))) + "</div>" +
               "</div>" +
               (f.is_dir
-                ? ""
+                ? '<button type="button" class="text-link" data-open-dir="' + esc(f.path) + '">Open</button>'
                 : '<button type="button" class="text-link" data-pull-path="' + esc(f.path) + '" data-pull-name="' + esc(f.name) + '">Download</button>') +
               "</div>"
           )
           .join("");
+        phoneFilesList.querySelectorAll("[data-open-dir]").forEach((el) => {
+          el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const targetDir = el.getAttribute("data-open-dir");
+            if (!targetDir) return;
+            fetch("/api/browse-phone", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ dir: targetDir }),
+            });
+          });
+        });
         phoneFilesList.querySelectorAll("[data-pull-path]").forEach((b) => {
           b.addEventListener("click", () => {
             fetch("/api/pull-phone-file", {
@@ -2896,14 +3065,25 @@ export function renderDashboardHtml({
     });
 
     // Opt-in 2-Way SMS
-    btnSmsRefresh.addEventListener("click", () => fetch("/api/sms-refresh", { method: "POST" }));
+    btnSmsRefresh.addEventListener("click", () => {
+      smsStatusEl.classList.remove("hidden", "ok", "err");
+      smsStatusEl.textContent = "Loading SMS threads from phone...";
+      fetch("/api/sms-refresh", { method: "POST" });
+    });
     document.getElementById("sms-send-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const addr = document.getElementById("sms-addr").value.trim();
-      const body = document.getElementById("sms-body").value.trim();
-      if (!addr || !body) return;
+      const addr = smsAddrInput.value.trim();
+      const body = smsBodyInput.value.trim();
+      if (!addr || !body) {
+        smsStatusEl.classList.remove("hidden", "ok");
+        smsStatusEl.classList.add("err");
+        smsStatusEl.textContent = "Enter both phone number and message text.";
+        return;
+      }
+      smsStatusEl.classList.remove("hidden", "ok", "err");
+      smsStatusEl.textContent = "Sending SMS to " + addr + "...";
       await fetch("/api/sms-send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address: addr, body }) });
-      document.getElementById("sms-body").value = "";
+      smsBodyInput.value = "";
     });
 
     // Local Smart Automations & LAN E2E

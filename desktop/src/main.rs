@@ -37,6 +37,334 @@ enum UserEvent {
 }
 
 #[cfg(target_os = "windows")]
+mod win_capture {
+    use std::ffi::c_void;
+    use std::io::{self, Write};
+    use std::ptr;
+    use std::slice;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const PIXEL_FORMAT_24BPP_RGB: i32 = 0x0002_1808;
+    const INTERPOLATION_MODE_BILINEAR: i32 = 3;
+    const ENCODER_PARAM_TYPE_LONG: u32 = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_JPEG: Guid = Guid {
+        data1: 0x557C_F401,
+        data2: 0x1A04,
+        data3: 0x11D3,
+        data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+    };
+
+    const ENCODER_QUALITY: Guid = Guid {
+        data1: 0x1D5B_E4B5,
+        data2: 0xFA4A,
+        data3: 0x452D,
+        data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
+    };
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    #[repr(C)]
+    struct EncoderParameter {
+        guid: Guid,
+        number_of_values: u32,
+        value_type: u32,
+        value: *const u32,
+    }
+
+    #[repr(C)]
+    struct EncoderParameters {
+        count: u32,
+        parameter: [EncoderParameter; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn BitBlt(
+            hdc_dest: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: isize,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+        fn DeleteObject(ho: isize) -> i32;
+        fn DeleteDC(hdc: isize) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(
+            h_global: isize,
+            f_delete_on_release: i32,
+            ppstm: *mut *mut c_void,
+        ) -> i32;
+        fn GetHGlobalFromStream(pstm: *mut c_void, phglobal: *mut isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(h_mem: isize) -> *const u8;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalSize(h_mem: isize) -> usize;
+    }
+
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const GdiplusStartupInput,
+            output: *mut c_void,
+        ) -> i32;
+        fn GdiplusShutdown(token: usize);
+        fn GdipCreateBitmapFromHBITMAP(
+            hbm: isize,
+            hpal: isize,
+            bitmap: *mut *mut c_void,
+        ) -> i32;
+        fn GdipCreateBitmapFromScan0(
+            width: i32,
+            height: i32,
+            stride: i32,
+            format: i32,
+            scan0: *mut u8,
+            bitmap: *mut *mut c_void,
+        ) -> i32;
+        fn GdipGetImageGraphicsContext(
+            image: *mut c_void,
+            graphics: *mut *mut c_void,
+        ) -> i32;
+        fn GdipSetInterpolationMode(graphics: *mut c_void, mode: i32) -> i32;
+        fn GdipDrawImageRectI(
+            graphics: *mut c_void,
+            image: *mut c_void,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn GdipSaveImageToStream(
+            image: *mut c_void,
+            stream: *mut c_void,
+            clsid_encoder: *const Guid,
+            encoder_params: *const EncoderParameters,
+        ) -> i32;
+        fn GdipDisposeImage(image: *mut c_void) -> i32;
+        fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    unsafe fn release_istream(stream: *mut c_void) {
+        if stream.is_null() {
+            return;
+        }
+        let vtbl = *(stream as *const *const usize);
+        let release_fn: extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        release_fn(stream);
+    }
+
+    unsafe fn capture_jpeg_bytes(max_width: i32, quality: u32) -> Option<Vec<u8>> {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        if sw <= 0 || sh <= 0 {
+            return None;
+        }
+        let hdc_screen = GetDC(0);
+        if hdc_screen == 0 {
+            return None;
+        }
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(hdc_screen, sw, sh);
+        if hdc_mem == 0 || hbm == 0 {
+            if hbm != 0 {
+                DeleteObject(hbm);
+            }
+            if hdc_mem != 0 {
+                DeleteDC(hdc_mem);
+            }
+            ReleaseDC(0, hdc_screen);
+            return None;
+        }
+
+        let old_obj = SelectObject(hdc_mem, hbm);
+        let blt_ok = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_screen, 0, 0, SRCCOPY);
+        SelectObject(hdc_mem, old_obj);
+        DeleteDC(hdc_mem);
+        ReleaseDC(0, hdc_screen);
+
+        if blt_ok == 0 {
+            DeleteObject(hbm);
+            return None;
+        }
+
+        let mut src_bmp: *mut c_void = ptr::null_mut();
+        let st = GdipCreateBitmapFromHBITMAP(hbm, 0, &mut src_bmp);
+        DeleteObject(hbm);
+        if st != 0 || src_bmp.is_null() {
+            return None;
+        }
+
+        let target_w = max_width.clamp(320, 1920).min(sw);
+        let target_h = (((sh as f64) * (target_w as f64) / (sw as f64)).round() as i32).max(180);
+
+        let mut dst_bmp: *mut c_void = ptr::null_mut();
+        let mut graphics: *mut c_void = ptr::null_mut();
+        let mut save_img = src_bmp;
+
+        if target_w < sw {
+            if GdipCreateBitmapFromScan0(
+                target_w,
+                target_h,
+                0,
+                PIXEL_FORMAT_24BPP_RGB,
+                ptr::null_mut(),
+                &mut dst_bmp,
+            ) == 0
+                && !dst_bmp.is_null()
+            {
+                if GdipGetImageGraphicsContext(dst_bmp, &mut graphics) == 0 && !graphics.is_null() {
+                    let _ = GdipSetInterpolationMode(graphics, INTERPOLATION_MODE_BILINEAR);
+                    if GdipDrawImageRectI(graphics, src_bmp, 0, 0, target_w, target_h) == 0 {
+                        save_img = dst_bmp;
+                    }
+                    GdipDeleteGraphics(graphics);
+                }
+            }
+        }
+
+        let mut stream: *mut c_void = ptr::null_mut();
+        let mut jpeg_out: Option<Vec<u8>> = None;
+        if CreateStreamOnHGlobal(0, 1, &mut stream) == 0 && !stream.is_null() {
+            let q_val: u32 = quality.clamp(30, 90);
+            let params = EncoderParameters {
+                count: 1,
+                parameter: [EncoderParameter {
+                    guid: ENCODER_QUALITY,
+                    number_of_values: 1,
+                    value_type: ENCODER_PARAM_TYPE_LONG,
+                    value: &q_val as *const u32,
+                }],
+            };
+            if GdipSaveImageToStream(save_img, stream, &CLSID_JPEG, &params) == 0 {
+                let mut hglobal: isize = 0;
+                if GetHGlobalFromStream(stream, &mut hglobal) == 0 && hglobal != 0 {
+                    let size = GlobalSize(hglobal);
+                    let ptr_data = GlobalLock(hglobal);
+                    if !ptr_data.is_null() && size > 0 {
+                        jpeg_out = Some(slice::from_raw_parts(ptr_data, size).to_vec());
+                        GlobalUnlock(hglobal);
+                    }
+                }
+            }
+            release_istream(stream);
+        }
+
+        if !dst_bmp.is_null() {
+            GdipDisposeImage(dst_bmp);
+        }
+        GdipDisposeImage(src_bmp);
+        jpeg_out
+    }
+
+    pub fn run_capture_cli(stream_mode: bool, max_width: i32, quality: u32, interval_ms: u64) {
+        unsafe {
+            let _ = SetProcessDPIAware();
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: 0,
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token: usize = 0;
+            if GdiplusStartup(&mut token, &input, ptr::null_mut()) != 0 {
+                return;
+            }
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            let interval = Duration::from_millis(interval_ms.clamp(60, 1000));
+            loop {
+                let started = Instant::now();
+                if let Some(bytes) = capture_jpeg_bytes(max_width, quality) {
+                    let b64 = base64_encode(&bytes);
+                    if out.write_all(b64.as_bytes()).is_err()
+                        || out.write_all(b"\n").is_err()
+                        || out.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+                if !stream_mode {
+                    break;
+                }
+                let elapsed = started.elapsed();
+                if elapsed < interval {
+                    thread::sleep(interval - elapsed);
+                }
+            }
+            GdiplusShutdown(token);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 mod win_hotkeys {
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
@@ -187,6 +515,9 @@ fn start_local_host_if_needed() -> Option<Child> {
     cmd.arg(&script)
         .current_dir(&script_dir)
         .env("MINTU_TRAY_ACTIVE", "1");
+    if let Ok(exe_path) = std::env::current_exe() {
+        cmd.env("KAIRO_EXE_PATH", exe_path);
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -358,6 +689,14 @@ fn main() -> wry::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--send-file" {
         let _ = send_file_cli(Path::new(&args[2]));
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    if args.len() >= 2 && (args[1] == "--capture-frame" || args[1] == "--capture-stream") {
+        let max_w = args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(960);
+        let qual = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(52);
+        let iv_ms = args.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(140);
+        win_capture::run_capture_cli(args[1] == "--capture-stream", max_w, qual, iv_ms);
         return Ok(());
     }
 

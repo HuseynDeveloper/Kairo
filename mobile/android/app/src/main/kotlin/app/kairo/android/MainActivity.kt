@@ -538,25 +538,67 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun listSafeFolder(dirName: String): Map<String, Any> {
-        val safeDir = if (allowedFolders.contains(dirName)) dirName else "Download"
+    private fun resolvePublicRoot(rootName: String): File {
+        return Environment.getExternalStoragePublicDirectory(
+            when (rootName) {
+                "DCIM" -> Environment.DIRECTORY_DCIM
+                "Documents" -> Environment.DIRECTORY_DOCUMENTS
+                "Pictures" -> Environment.DIRECTORY_PICTURES
+                else -> Environment.DIRECTORY_DOWNLOADS
+            }
+        )
+    }
+
+    private fun normalizeSafeRelPath(rawPath: String): Pair<String, List<String>> {
+        val cleaned = rawPath.replace("\\", "/").trim().trim('/')
+        if (cleaned.isEmpty()) return Pair("Download", emptyList())
+        val rawParts = cleaned.split("/").filter { it.isNotBlank() }
+        if (rawParts.isEmpty() || !allowedFolders.contains(rawParts[0])) {
+            return Pair("Download", emptyList())
+        }
+        val sub = mutableListOf<String>()
+        for (seg in rawParts.drop(1)) {
+            if (seg == "." || seg == ".." || seg.contains('\u0000')) {
+                return Pair(rawParts[0], emptyList())
+            }
+            sub.add(seg)
+        }
+        return Pair(rawParts[0], sub)
+    }
+
+    private fun listSafeFolder(rawPath: String): Map<String, Any> {
+        val (rootName, subParts) = normalizeSafeRelPath(rawPath)
         val items = mutableListOf<Map<String, Any>>()
+        var activeRel = if (subParts.isEmpty()) rootName else "$rootName/${subParts.joinToString("/")}"
+        var parentRel = if (subParts.isEmpty()) {
+            ""
+        } else if (subParts.size == 1) {
+            rootName
+        } else {
+            "$rootName/${subParts.dropLast(1).joinToString("/")}"
+        }
         try {
-            val base = Environment.getExternalStoragePublicDirectory(
-                when (safeDir) {
-                    "DCIM" -> Environment.DIRECTORY_DCIM
-                    "Documents" -> Environment.DIRECTORY_DOCUMENTS
-                    "Pictures" -> Environment.DIRECTORY_PICTURES
-                    else -> Environment.DIRECTORY_DOWNLOADS
-                }
+            val base = resolvePublicRoot(rootName)
+            var target = base
+            for (seg in subParts) target = File(target, seg)
+            val baseCanon = base.canonicalPath
+            val targetCanon = target.canonicalPath
+            if (targetCanon != baseCanon && !targetCanon.startsWith(baseCanon + File.separator)) {
+                target = base
+                activeRel = rootName
+                parentRel = ""
+            }
+            val rawList = target.listFiles()?.filter { !it.name.startsWith(".") } ?: emptyList()
+            val sorted = rawList.sortedWith(
+                compareByDescending<File> { it.isDirectory }
+                    .thenBy { if (it.isDirectory) it.name.lowercase() else "" }
+                    .thenByDescending { it.lastModified() }
             )
-            val list = base.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
-            for (f in list.take(60)) {
-                if (f.name.startsWith(".")) continue
+            for (f in sorted.take(120)) {
                 items.add(
                     mapOf(
                         "name" to f.name,
-                        "path" to "$safeDir/${f.name}",
+                        "path" to "$activeRel/${f.name}",
                         "is_dir" to f.isDirectory,
                         "size" to if (f.isFile) f.length() else 0L,
                         "date_ts" to f.lastModified()
@@ -565,23 +607,17 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: Exception) {
         }
-        return mapOf("dir" to safeDir, "total" to items.size, "items" to items)
+        return mapOf("dir" to activeRel, "parent" to parentRel, "total" to items.size, "items" to items)
     }
 
     private fun readSafeFile(relPath: String): ByteArray? {
-        val parts = relPath.split("/", limit = 2)
-        if (parts.size != 2 || !allowedFolders.contains(parts[0])) return null
-        val fileName = parts[1]
-        if (fileName.contains("..") || fileName.contains("/") || fileName.contains("\\")) return null
-        val base = Environment.getExternalStoragePublicDirectory(
-            when (parts[0]) {
-                "DCIM" -> Environment.DIRECTORY_DCIM
-                "Documents" -> Environment.DIRECTORY_DOCUMENTS
-                "Pictures" -> Environment.DIRECTORY_PICTURES
-                else -> Environment.DIRECTORY_DOWNLOADS
-            }
-        )
-        val target = File(base, fileName)
+        val cleaned = relPath.replace("\\", "/").trim().trim('/')
+        val parts = cleaned.split("/").filter { it.isNotBlank() }
+        if (parts.size < 2 || !allowedFolders.contains(parts[0])) return null
+        if (parts.any { it == "." || it == ".." || it.contains('\u0000') }) return null
+        val base = resolvePublicRoot(parts[0])
+        var target = base
+        for (seg in parts.drop(1)) target = File(target, seg)
         if (!target.canonicalPath.startsWith(base.canonicalPath + File.separator)) return null
         if (!target.isFile || target.length() > 50 * 1024 * 1024) return null
         return try {
@@ -1042,17 +1078,27 @@ class MainActivity : FlutterActivity() {
                 cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
             } ?: cm.cameraIdList.firstOrNull() ?: return false
 
+            val chars = cm.getCameraCharacteristics(camId)
+            val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+            val chosenSize = jpegSizes
+                .filter { it.width in 240..480 && it.height in 180..480 }
+                .maxByOrNull { it.width * it.height }
+                ?: jpegSizes.minByOrNull { it.width * it.height }
+                ?: Size(320, 240)
+
             val thread = HandlerThread("KairoWebcamThread").apply { start() }
             webcamThread = thread
             val handler = Handler(thread.looper)
 
-            val reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
+            val reader = ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.JPEG, 2)
             webcamReader = reader
             reader.setOnImageAvailableListener({ rdr ->
                 val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
                     val now = System.currentTimeMillis()
-                    if (now - lastCamSentMs < 180L) return@setOnImageAvailableListener
+                    if (now - lastCamSentMs < 110L) return@setOnImageAvailableListener
                     lastCamSentMs = now
                     val buf = img.planes[0].buffer
                     val bytes = ByteArray(buf.remaining())
@@ -1071,7 +1117,8 @@ class MainActivity : FlutterActivity() {
                     try {
                         val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                             addTarget(reader.surface)
-                            set(CaptureRequest.JPEG_QUALITY, 60.toByte())
+                            set(CaptureRequest.JPEG_QUALITY, 45.toByte())
+                            set(CaptureRequest.JPEG_ORIENTATION, sensorOrient)
                         }
                         @Suppress("DEPRECATION")
                         camera.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
@@ -1161,19 +1208,39 @@ class MainActivity : FlutterActivity() {
         return rows
     }
 
-    private fun sendSmsMessage(address: String, body: String): Boolean {
-        if (!hasSmsPerms() || address.isBlank() || body.isBlank()) return false
+    private fun sendSmsMessage(address: String, body: String): Map<String, Any> {
+        if (!hasSmsPerms()) return mapOf("ok" to false, "error" to "SMS permission not granted on phone")
+        val cleanAddr = address.trim().replace(Regex("[^0-9+*#]"), "")
+        val cleanBody = body.trim()
+        if (cleanAddr.isEmpty() || cleanBody.isEmpty()) {
+            return mapOf("ok" to false, "error" to "Phone number or message is empty")
+        }
         return try {
-            val mgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val baseMgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 getSystemService(SmsManager::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 SmsManager.getDefault()
             }
-            mgr.sendTextMessage(address, null, body, null, null)
-            true
-        } catch (_: Exception) {
-            false
+            val subId = SmsManager.getDefaultSmsSubscriptionId()
+            val mgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && subId >= 0) {
+                try {
+                    baseMgr.createForSubscriptionId(subId)
+                } catch (_: Exception) {
+                    baseMgr
+                }
+            } else {
+                baseMgr
+            }
+            val parts = mgr.divideMessage(cleanBody)
+            if (parts != null && parts.size > 1) {
+                mgr.sendMultipartTextMessage(cleanAddr, null, parts, null, null)
+            } else {
+                mgr.sendTextMessage(cleanAddr, null, cleanBody, null, null)
+            }
+            mapOf("ok" to true, "error" to "")
+        } catch (e: Exception) {
+            mapOf("ok" to false, "error" to (e.message ?: "SMS send failed"))
         }
     }
 }

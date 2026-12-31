@@ -36,8 +36,15 @@ import {
   sendMouseScroll,
   sendNormalizedMouseMove,
   sendNormalizedMouseClick,
+  listPcMonitors,
+  getCachedMonitor,
   startScreenStream,
   stopScreenStream,
+  startPcAudioStream,
+  stopPcAudioStream,
+  sendAnnotationStroke,
+  clearAnnotations,
+  stopAnnotationOverlay,
   sendKeyboardText,
   sendSpecialKey,
   stopInputHelper,
@@ -54,7 +61,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const PROTOCOL_REV = 6;
+const PROTOCOL_REV = 7;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_STREAM_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024; // 8 GB streaming directly to disk!
 const MAX_CLOUD_FILE_BYTES = 1.4 * 1024 * 1024;
@@ -85,11 +92,43 @@ const FONT_FILES = {
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
+  "X-Frame-Options": "SAMEORIGIN",
   "Referrer-Policy": "no-referrer",
   "Content-Security-Policy":
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'",
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src 'self' blob:; font-src 'self'; connect-src 'self'",
 };
+
+function guessMimeType(fileName) {
+  const ext = path.extname(String(fileName || "")).toLowerCase();
+  const map = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/plain; charset=utf-8",
+    ".json": "text/plain; charset=utf-8",
+    ".js": "text/plain; charset=utf-8",
+    ".mjs": "text/plain; charset=utf-8",
+    ".ts": "text/plain; charset=utf-8",
+    ".py": "text/plain; charset=utf-8",
+    ".rs": "text/plain; charset=utf-8",
+    ".kt": "text/plain; charset=utf-8",
+    ".dart": "text/plain; charset=utf-8",
+    ".html": "text/plain; charset=utf-8",
+    ".css": "text/plain; charset=utf-8",
+    ".csv": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".xml": "text/plain; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+  };
+  return map[ext] || "application/octet-stream";
+}
 
 export function timingSafeEqualStr(a, b) {
   const ha = crypto.createHash("sha256").update(String(a)).digest();
@@ -337,6 +376,7 @@ function loadOrCreateConfig(configPath, envRelayUrl) {
     automations: {
       batteryFullAlert: saved.automations?.batteryFullAlert !== false,
       autoPhotoBackup: Boolean(saved.automations?.autoPhotoBackup),
+      autoSyncFolder: Boolean(saved.automations?.autoSyncFolder),
       lanEncryption: saved.automations?.lanEncryption !== false,
     },
     customMacros:
@@ -436,9 +476,11 @@ export function createMintuConnectHost(options = {}) {
 
   const dropDir = options.dropDir ?? path.join(os.homedir(), "Downloads", "Kairo");
   const photoBackupDir = path.join(dropDir, "PhotoBackup");
+  const syncDir = path.join(dropDir, "Sync");
   const sentDir = path.join(dropDir, ".sent");
   fs.mkdirSync(dropDir, { recursive: true });
   fs.mkdirSync(photoBackupDir, { recursive: true });
+  fs.mkdirSync(syncDir, { recursive: true });
   fs.mkdirSync(sentDir, { recursive: true });
 
   const deviceId = options.deviceId ?? cfg.deviceId;
@@ -466,8 +508,14 @@ export function createMintuConnectHost(options = {}) {
   let fullBatteryAlertSent = false;
   let latestMirrorJpeg = null;
   let latestCamJpeg = null;
+  let latestPhonePreview = null; // { seq, name, path, mime, buf }
   const mjpegClients = new Set();
+  const micAudioClients = new Set();
   const remoteViewers = new Set();
+  const pcAudioViewers = new Set();
+  let syncWatcher = null;
+  let syncDebounceTimer = null;
+  const syncRecentlyWritten = new Map(); // filename -> { sha256, ts }
 
   // Outgoing AnyDesk-style PC-to-PC controller session
   let p2pWs = null;
@@ -493,25 +541,117 @@ export function createMintuConnectHost(options = {}) {
     screenMirrorSeq: 0,
     webcamActive: false,
     webcamSeq: 0,
+    micActive: false,
+    micLevel: 0,
+    pcAudioActive: false,
+    monitors: [{ index: 0, name: "Monitor 1 (Primary)", x: 0, y: 0, width: 1920, height: 1080, primary: true }],
+    remoteStreamConfig: { fps: 20, quality: 50, maxWidth: 960, monitorIndex: 0 },
+    phonePreviewSeq: 0,
+    phonePreviewMeta: null,
+    syncFolder: { enabled: cfg.automations.autoSyncFolder, path: syncDir, fileCount: 0, lastSyncTs: 0 },
     smsThreads: [],
     lastSmsStatus: null,
     remoteControlBy: "",
-    p2p: { connected: false, hostName: "", host: "", frameSeq: 0, discovered: [] },
+    p2p: { connected: false, hostName: "", host: "", frameSeq: 0, monitors: [], activeMonitor: 0, discovered: [] },
     lastHeartbeat: null,
     lastMediaAction: null,
     isRingingPc: false,
   };
 
+  function sha256File(fullPath) {
+    const hash = crypto.createHash("sha256");
+    hash.update(fs.readFileSync(fullPath));
+    return hash.digest("hex");
+  }
+
+  function scanLocalSyncManifest() {
+    const items = [];
+    try {
+      for (const name of fs.readdirSync(syncDir)) {
+        if (name.startsWith(".")) continue;
+        const full = path.join(syncDir, name);
+        const st = fs.statSync(full);
+        if (!st.isFile() || st.size > 20 * 1024 * 1024) continue;
+        items.push({ name, size: st.size, mtime: st.mtimeMs, sha256: sha256File(full) });
+      }
+    } catch {}
+    state.syncFolder.fileCount = items.length;
+    return items;
+  }
+
+  function triggerAutoSyncNow() {
+    if (!cfg.automations.autoSyncFolder) return;
+    const target = getActivePeer();
+    if (!target || target.meta.transport !== "LAN") return;
+    const localItems = scanLocalSyncManifest();
+    sendToPeer(target.peer, "sync_manifest_req", { local_items: localItems });
+  }
+
+  function startSyncFolderWatcher() {
+    if (syncWatcher) {
+      try { syncWatcher.close(); } catch {}
+      syncWatcher = null;
+    }
+    state.syncFolder.enabled = Boolean(cfg.automations.autoSyncFolder);
+    scanLocalSyncManifest();
+    if (!cfg.automations.autoSyncFolder || stopped) return;
+    try {
+      syncWatcher = fs.watch(syncDir, () => {
+        if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+        syncDebounceTimer = setTimeout(() => {
+          triggerAutoSyncNow();
+          pushSse();
+        }, 900);
+      });
+    } catch {}
+  }
+
+  function updatePcAudioStream() {
+    if (pcAudioViewers.size === 0) {
+      stopPcAudioStream();
+      state.pcAudioActive = false;
+      return;
+    }
+    state.pcAudioActive = true;
+    if (enableSystemBridge) {
+      startPcAudioStream((pcmB64) => {
+        for (const p of Array.from(pcAudioViewers)) {
+          if (p !== cloudPeerId && p.destroyed) {
+            pcAudioViewers.delete(p);
+            continue;
+          }
+          if (p !== cloudPeerId && typeof p.writableLength === "number" && p.writableLength > 64 * 1024) {
+            continue;
+          }
+          sendToPeer(p, "pc_audio_chunk", { pcm_b64: pcmB64 });
+        }
+        if (pcAudioViewers.size === 0) {
+          stopPcAudioStream();
+          state.pcAudioActive = false;
+        }
+      });
+    }
+  }
+
   function updateIncomingRemoteStream() {
     if (remoteViewers.size === 0) {
       stopScreenStream();
+      stopAnnotationOverlay();
       state.remoteControlBy = "";
       return;
     }
     const firstPeer = remoteViewers.values().next().value;
     const auth = authenticatedSockets.get(firstPeer);
     state.remoteControlBy = auth?.deviceName || "Remote Device";
+    const rc = state.remoteStreamConfig;
+    const intervalMs = Math.max(33, Math.min(250, Math.round(1000 / Math.max(5, Math.min(30, rc.fps || 20)))));
     if (enableSystemBridge) {
+      listPcMonitors().then((mons) => {
+        state.monitors = mons;
+        for (const p of Array.from(remoteViewers)) {
+          sendToPeer(p, "pc_monitors", { monitors: mons, active_index: rc.monitorIndex });
+        }
+      });
       startScreenStream(
         (jpgB64) => {
           const ts = Date.now();
@@ -520,14 +660,22 @@ export function createMintuConnectHost(options = {}) {
               remoteViewers.delete(p);
               continue;
             }
-            if (p !== cloudPeerId && typeof p.writableLength === "number" && p.writableLength > 128 * 1024) {
+            if (p !== cloudPeerId && typeof p.writableLength === "number" && p.writableLength > 192 * 1024) {
               continue;
             }
             sendToPeer(p, "pc_remote_frame", { jpg_b64: jpgB64, ts });
           }
-          if (remoteViewers.size === 0) stopScreenStream();
+          if (remoteViewers.size === 0) {
+            stopScreenStream();
+            stopAnnotationOverlay();
+          }
         },
-        { maxWidth: 854, quality: 48, intervalMs: 140 }
+        {
+          maxWidth: rc.maxWidth || 960,
+          quality: rc.quality || 50,
+          intervalMs,
+          monitorIndex: rc.monitorIndex || 0,
+        }
       );
     }
   }
@@ -556,12 +704,12 @@ export function createMintuConnectHost(options = {}) {
     saveConfig();
   }
 
-  function pushBufferToActivePhone(rawName, buf, label = "Sent File") {
+  function pushBufferToActivePhone(rawName, buf, label = "Sent File", targetDir = "") {
     const id = crypto.randomUUID();
     const { safeName } = resolveSafeChild(sentDir, rawName);
     const { fullPath } = resolveSafeChild(sentDir, `${id}-${safeName}`);
     fs.writeFileSync(fullPath, buf);
-    const item = { id, name: safeName, size: buf.length, fullPath, ts: Date.now() };
+    const item = { id, name: safeName, size: buf.length, fullPath, targetDir, ts: Date.now() };
     sentFiles.set(id, item);
     state.sentFilesList.unshift({ id, name: safeName, size: buf.length, ts: item.ts });
     if (state.sentFilesList.length > 40) state.sentFilesList.length = 40;
@@ -573,11 +721,12 @@ export function createMintuConnectHost(options = {}) {
           sendToPeer(target.peer, "cloud_file_drop", {
             name: safeName,
             size: buf.length,
+            target_dir: targetDir,
             data_b64: buf.toString("base64"),
           });
         }
       } else {
-        sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, ts: item.ts });
+        sendToPeer(target.peer, "pc_file_offer", { id, name: safeName, size: buf.length, target_dir: targetDir, ts: item.ts });
       }
     }
     addActivity(label, safeName, `${Math.max(1, Math.round(buf.length / 1024))} KB`);
@@ -729,6 +878,14 @@ export function createMintuConnectHost(options = {}) {
       screenMirrorSeq: state.screenMirrorSeq,
       webcamActive: state.webcamActive,
       webcamSeq: state.webcamSeq,
+      micActive: state.micActive,
+      micLevel: state.micLevel,
+      pcAudioActive: state.pcAudioActive,
+      monitors: state.monitors,
+      remoteStreamConfig: state.remoteStreamConfig,
+      phonePreviewSeq: state.phonePreviewSeq,
+      phonePreviewMeta: state.phonePreviewMeta,
+      syncFolder: state.syncFolder,
       smsThreads: state.smsThreads.slice(0, 40),
       lastSmsStatus: state.lastSmsStatus,
       remoteControlBy: state.remoteControlBy,
@@ -1358,13 +1515,163 @@ export function createMintuConnectHost(options = {}) {
       return;
     }
 
+    if (type === "pc_monitors_req") {
+      const mons = enableSystemBridge ? await listPcMonitors() : state.monitors;
+      state.monitors = mons;
+      sendToPeer(peer, "pc_monitors", { monitors: mons, active_index: state.remoteStreamConfig.monitorIndex });
+      return;
+    }
+
+    if (type === "pc_remote_config") {
+      const rc = state.remoteStreamConfig;
+      if (typeof payload.monitor_index === "number") rc.monitorIndex = Math.max(0, Math.min(8, Math.round(payload.monitor_index)));
+      if (typeof payload.fps === "number") rc.fps = Math.max(5, Math.min(30, Math.round(payload.fps)));
+      if (typeof payload.quality === "number") rc.quality = Math.max(30, Math.min(85, Math.round(payload.quality)));
+      if (typeof payload.max_width === "number") rc.maxWidth = Math.max(480, Math.min(1600, Math.round(payload.max_width)));
+      if (remoteViewers.size > 0) updateIncomingRemoteStream();
+      sendToPeer(peer, "pc_monitors", { monitors: state.monitors, active_index: rc.monitorIndex });
+      pushSse();
+      return;
+    }
+
     if (type === "pc_remote_move_norm") {
-      if (enableSystemBridge) sendNormalizedMouseMove(payload.x, payload.y);
+      if (enableSystemBridge) sendNormalizedMouseMove(payload.x, payload.y, getCachedMonitor(state.remoteStreamConfig.monitorIndex));
       return;
     }
 
     if (type === "pc_remote_click_norm") {
-      if (enableSystemBridge) sendNormalizedMouseClick(payload.x, payload.y, payload.button || "left");
+      if (enableSystemBridge) sendNormalizedMouseClick(payload.x, payload.y, payload.button || "left", getCachedMonitor(state.remoteStreamConfig.monitorIndex));
+      return;
+    }
+
+    // Live Screen Annotation (Draw / Clear on PC Desktop Overlay)
+    if (type === "annotate_stroke") {
+      if (enableSystemBridge && Array.isArray(payload.points)) {
+        sendAnnotationStroke(payload.color || "#EF4444", payload.points, state.remoteStreamConfig.monitorIndex);
+      }
+      return;
+    }
+
+    if (type === "annotate_clear") {
+      if (enableSystemBridge) clearAnnotations();
+      return;
+    }
+
+    // Bidirectional Audio: PC Audio -> Phone (WASAPI Loopback)
+    if (type === "pc_audio_start") {
+      pcAudioViewers.add(peer);
+      updatePcAudioStream();
+      addActivity("PC Audio", `Streaming PC audio to ${auth.deviceName}`);
+      pushSse();
+      return;
+    }
+
+    if (type === "pc_audio_stop") {
+      pcAudioViewers.delete(peer);
+      updatePcAudioStream();
+      pushSse();
+      return;
+    }
+
+    // Bidirectional Audio: Phone Mic -> PC Wireless Microphone
+    if (type === "mic_audio_chunk") {
+      const pcmB64 = typeof payload.pcm_b64 === "string" ? payload.pcm_b64 : "";
+      const rms = Number(payload.rms || 0);
+      if (pcmB64 && pcmB64.length < 120000) {
+        const wasActive = state.micActive;
+        state.micActive = true;
+        state.micLevel = Math.max(0, Math.min(1, rms));
+        const sseLine = `data: ${JSON.stringify({ pcm_b64: pcmB64, rms: state.micLevel })}\n\n`;
+        for (const res of Array.from(micAudioClients)) {
+          if (res.writableEnded) {
+            micAudioClients.delete(res);
+            continue;
+          }
+          try { res.write(sseLine); } catch { micAudioClients.delete(res); }
+        }
+        if (!wasActive) pushSse();
+      }
+      return;
+    }
+
+    if (type === "mic_stopped") {
+      state.micActive = false;
+      state.micLevel = 0;
+      pushSse();
+      return;
+    }
+
+    // Instant In-App Phone File Preview (RAM cached, no download clutter)
+    if (type === "phone_preview_data") {
+      const b64 = typeof payload.data_b64 === "string" ? payload.data_b64 : "";
+      const name = sanitizeFilename(payload.name || "preview.bin");
+      if (b64 && b64.length < 12 * 1024 * 1024) {
+        const buf = Buffer.from(b64, "base64");
+        const mime = String(payload.mime || guessMimeType(name));
+        state.phonePreviewSeq += 1;
+        latestPhonePreview = { seq: state.phonePreviewSeq, name, path: String(payload.path || ""), mime, buf };
+        state.phonePreviewMeta = { seq: state.phonePreviewSeq, name, mime, size: buf.length };
+        pushSse();
+      }
+      return;
+    }
+
+    // Kairo Auto-Sync Folder Manifest Exchange (SHA-256 loop-safe bidirectional sync)
+    if (type === "sync_manifest") {
+      const remoteItems = Array.isArray(payload.items) ? payload.items.slice(0, 100) : [];
+      const localItems = scanLocalSyncManifest();
+      const localByName = new Map(localItems.map((x) => [x.name, x]));
+      const remoteByName = new Map(remoteItems.map((x) => [String(x.name || ""), x]));
+      let pulled = 0;
+      let pushed = 0;
+      for (const r of remoteItems) {
+        const safe = sanitizeFilename(r.name || "");
+        const loc = localByName.get(safe);
+        const recent = syncRecentlyWritten.get(safe);
+        if (recent && recent.sha256 === r.sha256 && Date.now() - recent.ts < 8000) continue;
+        if (!loc || (loc.sha256 !== r.sha256 && Number(r.mtime || 0) > loc.mtime + 1500)) {
+          sendToPeer(peer, "sync_pull_req", { name: safe });
+          pulled++;
+        }
+      }
+      for (const l of localItems) {
+        const rem = remoteByName.get(l.name);
+        if (!rem || (rem.sha256 !== l.sha256 && l.mtime > Number(rem.mtime || 0) + 1500)) {
+          sendToPeer(peer, "sync_fetch_pc", { name: l.name, size: l.size, sha256: l.sha256 });
+          pushed++;
+        }
+      }
+      state.syncFolder.lastSyncTs = Date.now();
+      if (pulled > 0 || pushed > 0) {
+        addActivity("Auto-Sync", `Synced folder (${pulled} from phone, ${pushed} to phone)`);
+      }
+      pushSse();
+      return;
+    }
+
+    if (type === "sync_file_data") {
+      const rawName = String(payload.name || "");
+      const b64 = typeof payload.data_b64 === "string" ? payload.data_b64 : "";
+      if (rawName && b64 && b64.length < 28 * 1024 * 1024) {
+        try {
+          const buf = Buffer.from(b64, "base64");
+          const { safeName, fullPath } = resolveSafeChild(syncDir, rawName);
+          const h = crypto.createHash("sha256").update(buf).digest("hex");
+          syncRecentlyWritten.set(safeName, { sha256: h, ts: Date.now() });
+          fs.writeFileSync(fullPath, buf);
+          scanLocalSyncManifest();
+          state.syncFolder.lastSyncTs = Date.now();
+          addActivity("Auto-Sync", `Received ${safeName} into Sync folder`);
+          pushSse();
+        } catch {}
+      }
+      return;
+    }
+
+    if (type === "phone_fs_ack") {
+      if (payload.dir) sendToPeer(peer, "phone_ls_req", { dir: String(payload.dir).slice(0, 240) });
+      addActivity("Phone Files", payload.ok ? String(payload.message || "Updated") : String(payload.error || "Action failed"));
+      pushSse();
       return;
     }
 
@@ -1928,6 +2235,53 @@ export function createMintuConnectHost(options = {}) {
       }
       res.writeHead(404, SECURITY_HEADERS);
       res.end("Not Found");
+      return;
+    }
+
+    if (req.method === "GET" && urlPath.startsWith("/sync-file/")) {
+      if (!requireRemoteToken(req, res)) return;
+      try {
+        const raw = decodeURIComponent(urlPath.slice("/sync-file/".length));
+        const { fullPath, safeName } = resolveSafeChild(syncDir, raw);
+        if (!fs.existsSync(fullPath)) {
+          res.writeHead(404, SECURITY_HEADERS);
+          res.end("Not found");
+          return;
+        }
+        const st = fs.statSync(fullPath);
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${safeName}"`,
+          "Content-Length": String(st.size),
+        });
+        fs.createReadStream(fullPath).pipe(res);
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Invalid");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/sync-upload") {
+      if (!requireRemoteToken(req, res)) return;
+      try {
+        const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `sync-${Date.now()}.bin`));
+        const buf = await readBodyWithLimit(req, 20 * 1024 * 1024);
+        const { safeName, fullPath } = resolveSafeChild(syncDir, rawName);
+        const h = crypto.createHash("sha256").update(buf).digest("hex");
+        syncRecentlyWritten.set(safeName, { sha256: h, ts: Date.now() });
+        fs.writeFileSync(fullPath, buf);
+        scanLocalSyncManifest();
+        state.syncFolder.lastSyncTs = Date.now();
+        addActivity("Auto-Sync", `Synced ${safeName} from phone`);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, name: safeName }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Sync upload failed");
+      }
       return;
     }
 
@@ -2742,6 +3096,11 @@ export function createMintuConnectHost(options = {}) {
         const body = await readJson();
         if (typeof body.batteryFullAlert === "boolean") cfg.automations.batteryFullAlert = body.batteryFullAlert;
         if (typeof body.autoPhotoBackup === "boolean") cfg.automations.autoPhotoBackup = body.autoPhotoBackup;
+        if (typeof body.autoSyncFolder === "boolean") {
+          cfg.automations.autoSyncFolder = body.autoSyncFolder;
+          startSyncFolderWatcher();
+          if (body.autoSyncFolder) triggerAutoSyncNow();
+        }
         if (typeof body.lanEncryption === "boolean") cfg.automations.lanEncryption = body.lanEncryption;
         saveConfig();
         pushSse();
@@ -2751,6 +3110,179 @@ export function createMintuConnectHost(options = {}) {
         res.writeHead(400, SECURITY_HEADERS);
         res.end("Bad JSON");
       }
+      return;
+    }
+
+    // Kairo Auto-Sync Folder Dashboard Controls
+    if (req.method === "POST" && urlPath === "/api/sync-now") {
+      const target = getActivePeer();
+      if (target && target.meta.transport === "LAN") {
+        const localItems = scanLocalSyncManifest();
+        sendToPeer(target.peer, "sync_manifest_req", { local_items: localItems });
+      }
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/open-sync-folder") {
+      if (enableSystemBridge) openDropFolder(syncDir);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, syncDir }));
+      return;
+    }
+
+    // Direct Upload, Rename & Create Folder in Phone Storage
+    if (req.method === "POST" && urlPath === "/api/phone-mkdir") {
+      try {
+        const body = await readJson();
+        const dir = String(body.dir || "Download").replace(/\\/g, "/").trim().slice(0, 240);
+        const name = String(body.name || "").trim().slice(0, 120);
+        if (name && !dir.includes("..")) {
+          sendToActiveOrAll("phone_mkdir_req", { dir, name }, false);
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/phone-rename") {
+      try {
+        const body = await readJson();
+        const relPath = String(body.path || "").replace(/\\/g, "/").trim().slice(0, 260);
+        const newName = String(body.newName || "").trim().slice(0, 120);
+        const dir = String(body.dir || "Download").replace(/\\/g, "/").trim().slice(0, 240);
+        if (relPath && newName && !relPath.includes("..")) {
+          sendToActiveOrAll("phone_rename_req", { path: relPath, new_name: newName, dir }, false);
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/phone-upload-to-dir") {
+      try {
+        const rawName = decodeURIComponent(String(req.headers["x-file-name"] || `pc-file-${Date.now()}.bin`));
+        const targetDir = decodeURIComponent(String(req.headers["x-target-dir"] || "Download")).replace(/\\/g, "/").slice(0, 240);
+        const buf = await readBodyWithLimit(req, MAX_UPLOAD_BYTES);
+        const resFile = pushBufferToActivePhone(rawName, buf, `Uploaded to ${targetDir}`, targetDir);
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ...resFile }));
+      } catch (err) {
+        res.writeHead(400, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err?.message || "Upload failed" }));
+      }
+      return;
+    }
+
+    // Instant In-App File Previewer (PC received files + on-demand Phone file preview)
+    if (req.method === "GET" && urlPath === "/api/preview-local") {
+      try {
+        const fullUrl = new URL(req.url || "/", `http://127.0.0.1:${httpPort}`);
+        const name = String(fullUrl.searchParams.get("name") || "");
+        const { fullPath, safeName } = resolveSafeChild(dropDir, name);
+        if (!fs.existsSync(fullPath)) {
+          res.writeHead(404, SECURITY_HEADERS);
+          res.end("File not found");
+          return;
+        }
+        const mime = guessMimeType(safeName);
+        const st = fs.statSync(fullPath);
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": mime,
+          "Content-Disposition": `inline; filename="${safeName}"`,
+          "Content-Length": String(st.size),
+          "Cache-Control": "no-store",
+        });
+        fs.createReadStream(fullPath).pipe(res);
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Invalid preview request");
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/preview-phone-file") {
+      try {
+        const body = await readJson();
+        const relPath = String(body.path || "").slice(0, 260);
+        const name = sanitizeFilename(body.name || "file.bin");
+        if (relPath && !relPath.includes("..")) {
+          sendToActiveOrAll("phone_preview_req", { path: relPath, name }, false);
+        }
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/api/phone-preview-blob") {
+      if (!latestPhonePreview || !latestPhonePreview.buf) {
+        res.writeHead(404, SECURITY_HEADERS);
+        res.end("No preview ready");
+        return;
+      }
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": latestPhonePreview.mime,
+        "Content-Disposition": `inline; filename="${latestPhonePreview.name}"`,
+        "Content-Length": String(latestPhonePreview.buf.length),
+        "Cache-Control": "no-store",
+      });
+      res.end(latestPhonePreview.buf);
+      return;
+    }
+
+    // Bidirectional Audio: Phone Mic SSE PCM Stream + Controls
+    if (req.method === "GET" && urlPath === "/api/mic-audio-stream") {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(": connected\n\n");
+      micAudioClients.add(res);
+      req.on("close", () => micAudioClients.delete(res));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/phone-mic") {
+      try {
+        const body = await readJson();
+        const action = body.action === "stop" ? "stop" : "start";
+        if (action === "stop") {
+          state.micActive = false;
+          state.micLevel = 0;
+        }
+        sendToActiveOrAll("phone_mic_cmd", { action }, false);
+        pushSse();
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400, SECURITY_HEADERS);
+        res.end("Bad JSON");
+      }
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/api/monitors") {
+      const mons = enableSystemBridge ? await listPcMonitors() : state.monitors;
+      state.monitors = mons;
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, monitors: mons, active: state.remoteStreamConfig.monitorIndex }));
       return;
     }
 
@@ -2855,6 +3387,10 @@ export function createMintuConnectHost(options = {}) {
             } else if (msg.type === "pc_remote_frame" && msg.payload?.jpg_b64) {
               latestP2pJpeg = Buffer.from(msg.payload.jpg_b64, "base64");
               state.p2p.frameSeq += 1;
+              pushSse();
+            } else if (msg.type === "pc_monitors" && Array.isArray(msg.payload?.monitors)) {
+              state.p2p.monitors = msg.payload.monitors;
+              state.p2p.activeMonitor = Number(msg.payload.active_index || 0);
               pushSse();
             }
           } catch {}
@@ -2964,6 +3500,8 @@ export function createMintuConnectHost(options = {}) {
             const finish = (boundUdpPort) => {
               if (cfg.relayUrl) startCloudRelay();
               startAutoClipboardWatcher();
+              startSyncFolderWatcher();
+              if (enableSystemBridge) listPcMonitors().then((m) => { state.monitors = m; });
               const info = getPairInfo();
               resolve({ ...info, udpPort: boundUdpPort });
             };
@@ -3003,15 +3541,23 @@ export function createMintuConnectHost(options = {}) {
       new Promise((resolve) => {
         stopped = true;
         if (clipPollTimer) clearInterval(clipPollTimer);
+        if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+        if (syncWatcher) {
+          try { syncWatcher.close(); } catch {}
+          syncWatcher = null;
+        }
         stopCloudRelay();
         stopRingPc();
         stopScreenStream();
+        stopPcAudioStream();
+        stopAnnotationOverlay();
         stopInputHelper();
         if (p2pWs) {
           try { p2pWs.close(); } catch {}
           p2pWs = null;
         }
         for (const r of mjpegClients) r.end();
+        for (const r of micAudioClients) r.end();
         for (const s of clients) s.destroy();
         for (const r of sseClients) r.end();
         const closeHttp = () =>

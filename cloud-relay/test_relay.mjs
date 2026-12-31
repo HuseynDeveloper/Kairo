@@ -50,7 +50,7 @@ test("Cloud Relay E2E: AES-256-GCM remote Ring PC, Lock PC, Clipboard, Cloud Fil
     // Wait briefly for PC Host to join its Cloud Relay room
     await new Promise((r) => setTimeout(r, 250));
     const health = await (await fetch(`http://127.0.0.1:${hostInfo.httpPort}/health`)).json();
-    assert.equal(health.protocol_rev, 6);
+    assert.equal(health.protocol_rev, 7);
     assert.equal(health.cloud_connected, true);
 
     // 1. Intruder with wrong HMAC auth tag MUST be rejected with 403

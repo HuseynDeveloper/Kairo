@@ -1,8 +1,8 @@
 [package]
 name = "kairo_desktop"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "Native Windows desktop app for Kairo with System Tray and Auto-Start"
+description = "Cross-platform native desktop app for Kairo (Windows, macOS, Linux)"
 
 [[bin]]
 name = "Kairo"

@@ -341,7 +341,12 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
   bool _lanE2eActive = false;
   bool _camSending = false;
   bool _mirrorSending = false;
+  bool _micSending = false;
+  bool _micActive = false;
+  bool _pcAudioListening = false;
   final ValueNotifier<Uint8List?> _pcRemoteFrame = ValueNotifier<Uint8List?>(null);
+  final ValueNotifier<List<Map<String, dynamic>>> _pcMonitors = ValueNotifier<List<Map<String, dynamic>>>(const []);
+  final ValueNotifier<int> _pcActiveMonitor = ValueNotifier<int>(0);
 
   String _deviceModel = 'Android Phone';
   int _batteryPercent = 100;
@@ -512,6 +517,19 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
             await _send('cam_frame', {'jpg_b64': b64});
           } finally {
             _camSending = false;
+          }
+        }
+      } else if (call.method == 'onMicChunk' && _paired) {
+        if (_micSending) return;
+        final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+        final b64 = (args['pcm_b64'] as String?) ?? '';
+        final rms = (args['rms'] as num?)?.toDouble() ?? 0.0;
+        if (b64.isNotEmpty) {
+          _micSending = true;
+          try {
+            await _send('mic_audio_chunk', {'pcm_b64': b64, 'rms': rms});
+          } finally {
+            _micSending = false;
           }
         }
       }
@@ -776,7 +794,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     _addActivity('Received $name', '${(bytes.length / 1024).ceil()} KB · $loc', snack: true);
   }
 
-  Future<void> _downloadPcFile(String id, String name) async {
+  Future<void> _downloadPcFile(String id, String name, {String targetDir = ''}) async {
     final token = _sessionToken;
     final host = _hostCtrl.text.trim();
     final httpPort = int.tryParse(_httpPortCtrl.text.trim()) ?? 48102;
@@ -795,9 +813,71 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
       await for (final chunk in resp) {
         builder.add(chunk);
       }
-      await _saveBytesLocally(name, builder.takeBytes());
+      final bytes = builder.takeBytes();
+      if (targetDir.isNotEmpty) {
+        final ok = await _nativeChannel.invokeMethod<bool>('writeSafeFile', {
+              'dir': targetDir,
+              'name': name,
+              'bytes': bytes,
+            }) ??
+            false;
+        _addActivity(ok ? 'Saved to $targetDir' : 'Save failed', name, snack: true, isError: !ok);
+        unawaited(_pushPhoneFolderList(targetDir));
+      } else {
+        await _saveBytesLocally(name, bytes);
+      }
     } catch (e) {
       _addActivity('Download failed', '$e', snack: true, isError: true);
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> _pushSyncManifest() async {
+    try {
+      final list = await _nativeChannel.invokeMethod<List<dynamic>>('listSyncFolder') ?? [];
+      await _send('sync_manifest', {'items': list});
+    } catch (_) {}
+  }
+
+  Future<void> _uploadSyncFile(String name) async {
+    final token = _sessionToken;
+    final host = _hostCtrl.text.trim();
+    final httpPort = int.tryParse(_httpPortCtrl.text.trim()) ?? 48102;
+    if (token == null || host.isEmpty) return;
+    final bytes = await _nativeChannel.invokeMethod<Uint8List>('readSyncFile', {'name': name});
+    if (bytes == null) return;
+    final client = HttpClient();
+    try {
+      final req = await client.postUrl(Uri.parse('http://$host:$httpPort/sync-upload'));
+      req.headers.set('x-file-name', Uri.encodeComponent(name));
+      req.headers.set('x-mintu-token', token);
+      req.headers.contentLength = bytes.length;
+      req.add(bytes);
+      await req.close().timeout(const Duration(seconds: 30));
+    } catch (_) {
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> _downloadSyncFile(String name) async {
+    final token = _sessionToken;
+    final host = _hostCtrl.text.trim();
+    final httpPort = int.tryParse(_httpPortCtrl.text.trim()) ?? 48102;
+    if (token == null || host.isEmpty) return;
+    final client = HttpClient();
+    try {
+      final req = await client.getUrl(Uri.parse('http://$host:$httpPort/sync-file/${Uri.encodeComponent(name)}'));
+      req.headers.set('x-mintu-token', token);
+      final resp = await req.close().timeout(const Duration(seconds: 30));
+      if (resp.statusCode != 200) return;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in resp) {
+        builder.add(chunk);
+      }
+      await _nativeChannel.invokeMethod('writeSyncFile', {'name': name, 'bytes': builder.takeBytes()});
+    } catch (_) {
     } finally {
       client.close();
     }
@@ -1041,7 +1121,61 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
     } else if (type == 'pc_file_offer') {
       final id = (payload['id'] as String?) ?? '';
       final name = (payload['name'] as String?) ?? 'pc-file.bin';
-      if (id.isNotEmpty) unawaited(_downloadPcFile(id, name));
+      final targetDir = (payload['target_dir'] as String?) ?? '';
+      if (id.isNotEmpty) unawaited(_downloadPcFile(id, name, targetDir: targetDir));
+    } else if (type == 'phone_mkdir_req') {
+      final dir = (payload['dir'] as String?) ?? 'Download';
+      final name = (payload['name'] as String?) ?? '';
+      final ok = await _nativeChannel.invokeMethod<bool>('createSafeFolder', {'dir': dir, 'name': name}) ?? false;
+      await _send('phone_fs_ack', {'ok': ok, 'dir': dir, 'message': 'Created folder $name', 'error': 'Could not create folder'});
+    } else if (type == 'phone_rename_req') {
+      final relPath = (payload['path'] as String?) ?? '';
+      final newName = (payload['new_name'] as String?) ?? '';
+      final dir = (payload['dir'] as String?) ?? 'Download';
+      final ok = await _nativeChannel.invokeMethod<bool>('renameSafeEntry', {'path': relPath, 'newName': newName}) ?? false;
+      await _send('phone_fs_ack', {'ok': ok, 'dir': dir, 'message': 'Renamed to $newName', 'error': 'Could not rename item'});
+    } else if (type == 'phone_preview_req') {
+      final relPath = (payload['path'] as String?) ?? '';
+      final name = (payload['name'] as String?) ?? 'file.bin';
+      final bytes = await _nativeChannel.invokeMethod<Uint8List>('readSafeFileBytes', {'path': relPath});
+      if (bytes != null && bytes.length <= 8 * 1024 * 1024) {
+        await _send('phone_preview_data', {
+          'path': relPath,
+          'name': name,
+          'data_b64': base64Encode(bytes),
+        });
+      }
+    } else if (type == 'sync_manifest_req') {
+      unawaited(_pushSyncManifest());
+    } else if (type == 'sync_pull_req') {
+      final name = (payload['name'] as String?) ?? '';
+      if (name.isNotEmpty) unawaited(_uploadSyncFile(name));
+    } else if (type == 'sync_fetch_pc') {
+      final name = (payload['name'] as String?) ?? '';
+      if (name.isNotEmpty) unawaited(_downloadSyncFile(name));
+    } else if (type == 'pc_monitors') {
+      final list = (payload['monitors'] as List?)
+              ?.whereType<Map>()
+              .map((m) => m.cast<String, dynamic>())
+              .toList() ??
+          const [];
+      _pcMonitors.value = list;
+      _pcActiveMonitor.value = (payload['active_index'] as num?)?.toInt() ?? 0;
+    } else if (type == 'phone_mic_cmd') {
+      final act = (payload['action'] as String?) ?? 'start';
+      if (act == 'stop') {
+        await _nativeChannel.invokeMethod('stopPhoneMic');
+        if (mounted) setState(() => _micActive = false);
+        await _send('mic_stopped', {});
+      } else {
+        final ok = await _nativeChannel.invokeMethod<bool>('startPhoneMic') ?? false;
+        if (mounted) setState(() => _micActive = ok);
+      }
+    } else if (type == 'pc_audio_chunk') {
+      final b64 = (payload['pcm_b64'] as String?) ?? '';
+      if (b64.isNotEmpty && _pcAudioListening) {
+        unawaited(_nativeChannel.invokeMethod('feedPcAudioChunk', {'pcm_b64': b64}));
+      }
     } else if (type == 'cloud_file_drop') {
       final name = (payload['name'] as String?) ?? 'cloud-file.bin';
       final b64 = (payload['data_b64'] as String?) ?? '';
@@ -2084,6 +2218,7 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
 
   void _openFullScreenPcRemote() {
     unawaited(_send('pc_remote_start', {}));
+    unawaited(_send('pc_monitors_req', {}));
     Navigator.of(context)
         .push(
           MaterialPageRoute<void>(
@@ -2092,6 +2227,8 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
               lang: widget.lang,
               hostName: _hostName,
               frameListenable: _pcRemoteFrame,
+              monitorsListenable: _pcMonitors,
+              activeMonitorListenable: _pcActiveMonitor,
               onSend: _send,
             ),
           ),
@@ -2415,13 +2552,102 @@ class _MintuConnectShellState extends State<MintuConnectShell> with WidgetsBindi
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('Remote Desktop (AnyDesk)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
-                    Text('Live interactive PC screen control', style: TextStyle(fontSize: 11.5, color: kSecondary)),
+                    Text('Multi-monitor, 20-30 FPS & live draw', style: TextStyle(fontSize: 11.5, color: kSecondary)),
                   ],
                 ),
               ),
               FilledButton(
                 onPressed: _openFullScreenPcRemote,
                 child: Text('Control PC'),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 12),
+
+        // BIDIRECTIONAL AUDIO (LISTEN TO PC AUDIO + PHONE AS PC MIC)
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.headphones_outlined, size: 19, color: kAccent),
+                  SizedBox(width: 8),
+                  Text('Bidirectional Audio', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+                ],
+              ),
+              SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        if (_pcAudioListening) {
+                          setState(() => _pcAudioListening = false);
+                          await _nativeChannel.invokeMethod('stopPcAudioPlayer');
+                          await _send('pc_audio_stop', {});
+                        } else {
+                          final ok = await _nativeChannel.invokeMethod<bool>('startPcAudioPlayer') ?? false;
+                          if (ok && mounted) {
+                            setState(() => _pcAudioListening = true);
+                            await _send('pc_audio_start', {});
+                          }
+                        }
+                      },
+                      icon: Icon(_pcAudioListening ? Icons.volume_off_outlined : Icons.volume_up_outlined, size: 16),
+                      label: Text(_pcAudioListening ? 'Stop PC Audio' : 'Listen PC Audio', style: TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        if (_micActive) {
+                          setState(() => _micActive = false);
+                          await _nativeChannel.invokeMethod('stopPhoneMic');
+                          await _send('mic_stopped', {});
+                        } else {
+                          final ok = await _nativeChannel.invokeMethod<bool>('startPhoneMic') ?? false;
+                          if (mounted) setState(() => _micActive = ok);
+                        }
+                      },
+                      icon: Icon(_micActive ? Icons.mic_off_outlined : Icons.mic_none_outlined, size: 16),
+                      label: Text(_micActive ? 'Stop Mic' : 'Phone as Mic', style: TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 12),
+
+        // AUTO-SYNC FOLDER (DOWNLOADS/KAIRO/SYNC)
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(8), border: Border.all(color: kLine)),
+          child: Row(
+            children: [
+              Icon(Icons.folder_copy_outlined, size: 20, color: kAccent),
+              SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Kairo Sync Folder', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: kText)),
+                    Text('Downloads/Kairo/Sync', style: TextStyle(fontSize: 11.5, color: kSecondary)),
+                  ],
+                ),
+              ),
+              OutlinedButton(
+                onPressed: () {
+                  unawaited(_pushSyncManifest());
+                  _addActivity('Auto-Sync', 'Syncing Downloads/Kairo/Sync...', snack: true);
+                },
+                child: Text('Sync Now'),
               ),
             ],
           ),
@@ -3084,11 +3310,46 @@ class _FullScreenTrackpadPageState extends State<_FullScreenTrackpadPage> {
   }
 }
 
+class _AnnStroke {
+  final Color color;
+  final List<Offset> points;
+  _AnnStroke(this.color, this.points);
+}
+
+class _AnnPainter extends CustomPainter {
+  final List<_AnnStroke> strokes;
+  _AnnPainter(this.strokes);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final s in strokes) {
+      if (s.points.length < 2) continue;
+      final paint = Paint()
+        ..color = s.color
+        ..strokeWidth = 3.5
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.stroke;
+      final path = Path()
+        ..moveTo(s.points[0].dx * size.width, s.points[0].dy * size.height);
+      for (int i = 1; i < s.points.length; i++) {
+        path.lineTo(s.points[i].dx * size.width, s.points[i].dy * size.height);
+      }
+      canvas.drawPath(path, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _AnnPainter oldDelegate) => true;
+}
+
 class _FullScreenPcRemotePage extends StatefulWidget {
   final MintuPalette palette;
   final String lang;
   final String hostName;
   final ValueNotifier<Uint8List?> frameListenable;
+  final ValueNotifier<List<Map<String, dynamic>>> monitorsListenable;
+  final ValueNotifier<int> activeMonitorListenable;
   final Future<void> Function(String type, Map<String, dynamic> payload) onSend;
 
   const _FullScreenPcRemotePage({
@@ -3096,6 +3357,8 @@ class _FullScreenPcRemotePage extends StatefulWidget {
     required this.lang,
     required this.hostName,
     required this.frameListenable,
+    required this.monitorsListenable,
+    required this.activeMonitorListenable,
     required this.onSend,
   });
 
@@ -3106,6 +3369,11 @@ class _FullScreenPcRemotePage extends StatefulWidget {
 class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
   bool _rightClickMode = false;
   bool _showKbd = false;
+  bool _annotateMode = false;
+  int _fps = 20;
+  String _annHex = '#EF4444';
+  final List<_AnnStroke> _strokes = [];
+  List<Offset> _activePoints = [];
   int _lastMoveMs = 0;
   final _kbdCtrl = TextEditingController();
   final _imgKey = GlobalKey();
@@ -3114,6 +3382,12 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
   void dispose() {
     _kbdCtrl.dispose();
     super.dispose();
+  }
+
+  Color _hexToColor(String h) {
+    if (h == '#3B82F6') return const Color(0xFF3B82F6);
+    if (h == '#F59E0B') return const Color(0xFFF59E0B);
+    return const Color(0xFFEF4444);
   }
 
   String _t(String k) => trMobile(widget.lang, k);
@@ -3128,7 +3402,7 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
           children: [
             Container(
               color: p.surface,
-              padding: const EdgeInsets.fromLTRB(6, 4, 10, 4),
+              padding: const EdgeInsets.fromLTRB(4, 4, 8, 4),
               child: Row(
                 children: [
                   IconButton(
@@ -3137,10 +3411,22 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
                   ),
                   Expanded(
                     child: Text(
-                      '${widget.hostName} · AnyDesk Mode',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: p.text),
+                      '${widget.hostName} · $_fps FPS',
+                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: p.text),
                       overflow: TextOverflow.ellipsis,
                     ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      final next = _fps == 20 ? 30 : _fps == 30 ? 10 : 20;
+                      setState(() => _fps = next);
+                      widget.onSend('pc_remote_config', {'fps': next});
+                    },
+                    child: Text('${_fps}fps', style: TextStyle(fontSize: 12, color: p.accent)),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.draw_outlined, color: _annotateMode ? p.accent : p.text),
+                    onPressed: () => setState(() => _annotateMode = !_annotateMode),
                   ),
                   IconButton(
                     icon: Icon(Icons.keyboard_outlined, color: _showKbd ? p.accent : p.text),
@@ -3148,6 +3434,74 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
                   ),
                 ],
               ),
+            ),
+            ValueListenableBuilder<List<Map<String, dynamic>>>(
+              valueListenable: widget.monitorsListenable,
+              builder: (_, mons, _) {
+                if (mons.length <= 1 && !_annotateMode) return SizedBox.shrink();
+                return Container(
+                  color: p.surface,
+                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        if (mons.length > 1)
+                          ValueListenableBuilder<int>(
+                            valueListenable: widget.activeMonitorListenable,
+                            builder: (_, activeIdx, _) => Row(
+                              children: mons
+                                  .map((m) {
+                                    final idx = (m['index'] as num?)?.toInt() ?? 0;
+                                    final sel = idx == activeIdx;
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 6),
+                                      child: ChoiceChip(
+                                        label: Text('Display ${idx + 1}', style: TextStyle(fontSize: 11.5)),
+                                        selected: sel,
+                                        onSelected: (_) {
+                                          widget.activeMonitorListenable.value = idx;
+                                          widget.onSend('pc_remote_config', {'monitor_index': idx});
+                                        },
+                                      ),
+                                    );
+                                  })
+                                  .toList(),
+                            ),
+                          ),
+                        if (_annotateMode) ...[
+                          for (final c in ['#EF4444', '#3B82F6', '#F59E0B'])
+                            Padding(
+                              padding: const EdgeInsets.only(right: 6),
+                              child: GestureDetector(
+                                onTap: () => setState(() => _annHex = c),
+                                child: Container(
+                                  width: 24,
+                                  height: 24,
+                                  decoration: BoxDecoration(
+                                    color: _hexToColor(c),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: _annHex == c ? p.text : Colors.transparent,
+                                      width: 2,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          TextButton(
+                            onPressed: () {
+                              setState(() => _strokes.clear());
+                              widget.onSend('annotate_clear', {});
+                            },
+                            child: Text('Clear', style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
             if (_showKbd)
               Container(
@@ -3217,34 +3571,74 @@ class _FullScreenPcRemotePageState extends State<_FullScreenPcRemotePage> {
                           );
                         }
                         return GestureDetector(
-                          onTapUp: (d) {
-                            final pt = normOf(d.localPosition);
-                            widget.onSend('pc_remote_click_norm', {
-                              'x': pt.dx,
-                              'y': pt.dy,
-                              'button': _rightClickMode ? 'right' : 'left',
-                            });
-                          },
-                          onDoubleTapDown: (d) {
-                            final pt = normOf(d.localPosition);
-                            widget.onSend('pc_remote_click_norm', {'x': pt.dx, 'y': pt.dy, 'button': 'double'});
-                          },
-                          onLongPressStart: (d) {
-                            final pt = normOf(d.localPosition);
-                            widget.onSend('pc_remote_click_norm', {'x': pt.dx, 'y': pt.dy, 'button': 'right'});
-                          },
+                          onTapUp: _annotateMode
+                              ? null
+                              : (d) {
+                                  final pt = normOf(d.localPosition);
+                                  widget.onSend('pc_remote_click_norm', {
+                                    'x': pt.dx,
+                                    'y': pt.dy,
+                                    'button': _rightClickMode ? 'right' : 'left',
+                                  });
+                                },
+                          onDoubleTapDown: _annotateMode
+                              ? null
+                              : (d) {
+                                  final pt = normOf(d.localPosition);
+                                  widget.onSend('pc_remote_click_norm', {'x': pt.dx, 'y': pt.dy, 'button': 'double'});
+                                },
+                          onLongPressStart: _annotateMode
+                              ? null
+                              : (d) {
+                                  final pt = normOf(d.localPosition);
+                                  widget.onSend('pc_remote_click_norm', {'x': pt.dx, 'y': pt.dy, 'button': 'right'});
+                                },
+                          onPanStart: _annotateMode
+                              ? (d) {
+                                  final pt = normOf(d.localPosition);
+                                  setState(() {
+                                    _activePoints = [pt];
+                                    _strokes.add(_AnnStroke(_hexToColor(_annHex), _activePoints));
+                                  });
+                                }
+                              : null,
                           onPanUpdate: (d) {
-                            final now = DateTime.now().millisecondsSinceEpoch;
-                            if (now - _lastMoveMs < 60) return;
-                            _lastMoveMs = now;
                             final pt = normOf(d.localPosition);
+                            if (_annotateMode) {
+                              setState(() => _activePoints.add(pt));
+                              return;
+                            }
+                            final now = DateTime.now().millisecondsSinceEpoch;
+                            if (now - _lastMoveMs < 45) return;
+                            _lastMoveMs = now;
                             widget.onSend('pc_remote_move_norm', {'x': pt.dx, 'y': pt.dy});
                           },
-                          child: Image.memory(
-                            bytes,
-                            key: _imgKey,
-                            gaplessPlayback: true,
-                            fit: BoxFit.contain,
+                          onPanEnd: _annotateMode
+                              ? (_) {
+                                  if (_activePoints.length >= 2) {
+                                    widget.onSend('annotate_stroke', {
+                                      'color': _annHex,
+                                      'points': _activePoints.map((o) => {'x': o.dx, 'y': o.dy}).toList(),
+                                    });
+                                  }
+                                  _activePoints = [];
+                                }
+                              : null,
+                          child: Stack(
+                            children: [
+                              Image.memory(
+                                bytes,
+                                key: _imgKey,
+                                gaplessPlayback: true,
+                                fit: BoxFit.contain,
+                              ),
+                              if (_strokes.isNotEmpty)
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: CustomPaint(painter: _AnnPainter(_strokes)),
+                                  ),
+                                ),
+                            ],
                           ),
                         );
                       },

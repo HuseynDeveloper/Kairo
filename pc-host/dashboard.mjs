@@ -1374,6 +1374,95 @@ export function renderDashboardHtml({
     color: #DC2626;
   }
 
+  .preview-modal-card {
+    width: min(880px, 92vw);
+    max-height: 86vh;
+    background: var(--elevated);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .preview-body {
+    flex: 1;
+    min-height: 240px;
+    max-height: 68vh;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--sidebar);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .preview-body img {
+    max-width: 100%;
+    max-height: 66vh;
+    object-fit: contain;
+  }
+
+  .preview-body iframe {
+    width: 100%;
+    height: 66vh;
+    border: none;
+    background: #FFFFFF;
+  }
+
+  .preview-body pre {
+    width: 100%;
+    height: 100%;
+    padding: 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+    align-self: flex-start;
+  }
+
+  .vu-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 99px;
+    background: var(--line);
+    overflow: hidden;
+    min-width: 100px;
+  }
+
+  .vu-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--connected);
+    transition: width 70ms linear;
+  }
+
+  .p2p-stage-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+  }
+
+  .p2p-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    border-radius: 8px;
+  }
+
+  .p2p-canvas.drawing {
+    pointer-events: auto;
+    cursor: crosshair;
+  }
+
   /* QR Modal */
   .modal-backdrop {
     position: fixed;
@@ -1642,12 +1731,27 @@ export function renderDashboardHtml({
           </div>
         </div>
 
-        <!-- TAB 3: FILES (BROWSE PHONE) -->
+        <!-- TAB 3: FILES (BROWSE PHONE + UPLOAD / MKDIR / RENAME / PREVIEW + AUTO-SYNC) -->
         <div class="view-body hidden" id="view-files">
           <div class="tab-pane">
             <div class="sub-header">
               <h3 class="section-title">Browse Phone Storage</h3>
-              <button type="button" class="text-link" id="btn-open-folder-2">Open PC Drops</button>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input type="file" id="phone-upload-input" class="hidden" multiple />
+                <button type="button" class="primary-btn" id="btn-phone-upload" disabled>Upload Here</button>
+                <button type="button" class="secondary-btn" id="btn-phone-mkdir" disabled>New Folder</button>
+                <button type="button" class="text-link" id="btn-open-folder-2">Open PC Drops</button>
+              </div>
+            </div>
+            <div class="macro-card" style="margin-bottom:12px;">
+              <div style="min-width:0;">
+                <div style="font-size:12.5px;font-weight:600;">Kairo Auto-Sync Folder</div>
+                <div style="font-size:11.5px;color:var(--secondary);" id="sync-folder-meta">Downloads/Kairo/Sync &middot; Off</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+                <button type="button" class="secondary-btn" id="btn-sync-now" disabled>Sync Now</button>
+                <button type="button" class="secondary-btn" id="btn-open-sync">Open Sync Folder</button>
+              </div>
             </div>
             <div class="dir-bar" id="phone-dir-bar">
               <button type="button" class="dir-chip active" data-dir="Download">Download</button>
@@ -1735,10 +1839,26 @@ export function renderDashboardHtml({
               <button type="submit" class="primary-btn" id="btn-p2p-connect">Connect PC</button>
               <span style="font-size:12px;color:var(--secondary);align-self:center;" id="p2p-status-text">Not connected · AES-256-GCM encrypted</span>
             </form>
-            <div id="p2p-discovered-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+            <div id="p2p-discovered-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;"></div>
+            <div id="p2p-toolbar" class="hidden" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+              <div id="p2p-monitor-bar" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+              <select id="p2p-fps-select" class="filter-input" style="flex:0 0 auto;width:130px;">
+                <option value="10">Eco (10 FPS)</option>
+                <option value="20" selected>Smooth (20 FPS)</option>
+                <option value="30">Turbo (30 FPS)</option>
+              </select>
+              <button type="button" class="mini-pill" id="btn-p2p-annotate">Annotate: Off</button>
+              <button type="button" class="mini-pill on" data-ann-color="#EF4444" style="color:#EF4444;">Red</button>
+              <button type="button" class="mini-pill" data-ann-color="#3B82F6" style="color:#3B82F6;">Blue</button>
+              <button type="button" class="mini-pill" data-ann-color="#F59E0B" style="color:#D97706;">Amber</button>
+              <button type="button" class="mini-pill" id="btn-p2p-clear-ann">Clear Drawing</button>
+            </div>
             <div class="mirror-stage" id="p2p-stage" style="flex-direction:column;gap:8px;">
               <p class="empty-line" id="p2p-empty">Discover another Kairo PC on LAN or enter its IP + 6-digit PIN for live interactive remote desktop control.</p>
-              <img class="mirror-img hidden" id="p2p-img" alt="Remote PC Screen" style="cursor:crosshair;max-height:430px;user-select:none;" draggable="false" />
+              <div class="p2p-stage-wrap">
+                <img class="mirror-img hidden" id="p2p-img" alt="Remote PC Screen" style="cursor:crosshair;max-height:420px;user-select:none;" draggable="false" />
+                <canvas class="p2p-canvas hidden" id="p2p-canvas"></canvas>
+              </div>
               <form id="p2p-type-form" class="hidden" style="display:flex;gap:6px;width:100%;max-width:520px;">
                 <input type="text" id="p2p-type-input" class="filter-input" placeholder="Type text onto remote PC..." />
                 <button type="submit" class="primary-btn">Type</button>
@@ -1760,12 +1880,31 @@ export function renderDashboardHtml({
                 <button type="button" class="secondary-btn" id="btn-cam-stop" disabled>Stop</button>
               </div>
             </div>
-            <div style="font-size:12px;color:var(--secondary);margin-bottom:10px;">
-              OBS / Browser MJPEG Stream URL: <code style="color:var(--accent);">http://127.0.0.1:${httpPort}/api/phone-cam.mjpeg</code>
+            <div style="font-size:12px;color:var(--secondary);margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>OBS / Browser MJPEG Stream URL: <code style="color:var(--accent);">http://127.0.0.1:${httpPort}/api/phone-cam.mjpeg</code></span>
+              <span id="webcam-fps" style="font-weight:500;"></span>
             </div>
-            <div class="mirror-stage">
+            <div class="mirror-stage" style="min-height:220px;">
               <p class="empty-line" id="webcam-empty">Click Start Camera to stream your phone camera wirelessly to PC or OBS.</p>
               <img class="mirror-img hidden" id="webcam-img" alt="Phone Webcam" />
+            </div>
+
+            <div class="sub-header" style="margin-top:18px;">
+              <h3 class="section-title">Wireless Phone Microphone &amp; PC Audio</h3>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="primary-btn" id="btn-mic-start" disabled>Start Phone Mic</button>
+                <button type="button" class="secondary-btn" id="btn-mic-stop" disabled>Stop Mic</button>
+              </div>
+            </div>
+            <div class="macro-card" style="gap:12px;flex-wrap:wrap;">
+              <span style="font-size:12.5px;font-weight:500;" id="mic-status-label">Mic idle</span>
+              <div class="vu-track"><div class="vu-fill" id="mic-vu-fill"></div></div>
+              <select id="mic-sink-select" class="filter-input" style="flex:0 0 auto;width:210px;" title="Output device (choose VB-Cable to route into Discord/OBS)">
+                <option value="">Default PC Output</option>
+              </select>
+            </div>
+            <div style="font-size:11.5px;color:var(--secondary);margin-top:6px;">
+              Tip: Select VB-Cable / Virtual Audio Input above to use your phone as a live microphone in Discord, Zoom, or OBS. To listen to PC audio on your phone, enable Listen to PC Audio in the Kairo Android app.
             </div>
           </div>
         </div>
@@ -1817,6 +1956,10 @@ export function renderDashboardHtml({
               <label class="macro-card" style="cursor:pointer;">
                 <span style="font-size:12.5px;font-weight:500;">Auto Photo Backup</span>
                 <input type="checkbox" id="chk-auto-backup" />
+              </label>
+              <label class="macro-card" style="cursor:pointer;">
+                <span style="font-size:12.5px;font-weight:500;">Auto-Sync Folder (Downloads/Kairo/Sync)</span>
+                <input type="checkbox" id="chk-auto-sync" />
               </label>
               <label class="macro-card" style="cursor:pointer;">
                 <span style="font-size:12.5px;font-weight:500;">Battery 100% Full Alert</span>
@@ -1889,6 +2032,22 @@ export function renderDashboardHtml({
   <!-- FULL-WINDOW DRAG-DROP OVERLAY -->
   <div class="drop-overlay hidden" id="drop-overlay">
     <div class="drop-overlay-card" id="drop-overlay-text">Drop files anywhere to send to phone</div>
+  </div>
+
+  <!-- INSTANT IN-APP FILE PREVIEW MODAL -->
+  <div class="modal-backdrop hidden" id="preview-modal">
+    <div class="preview-modal-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="font-size:14px;font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" id="preview-modal-title">Preview</div>
+        <div style="display:flex;gap:8px;flex-shrink:0;">
+          <a class="secondary-btn hidden" id="preview-modal-download" href="#" download style="text-decoration:none;display:inline-flex;align-items:center;">Download</a>
+          <button type="button" class="secondary-btn" id="btn-close-preview-modal">Close</button>
+        </div>
+      </div>
+      <div class="preview-body" id="preview-modal-body">
+        <p class="empty-line">Loading preview...</p>
+      </div>
+    </div>
   </div>
 
   <!-- SHOW-AS-QR MODAL -->
@@ -2015,7 +2174,30 @@ export function renderDashboardHtml({
     const p2pFileInput = document.getElementById("p2p-file-input");
     const chkLanE2e = document.getElementById("chk-lan-e2e");
     const chkAutoBackup = document.getElementById("chk-auto-backup");
+    const chkAutoSync = document.getElementById("chk-auto-sync");
     const chkBatFull = document.getElementById("chk-bat-full");
+    const btnPhoneUpload = document.getElementById("btn-phone-upload");
+    const phoneUploadInput = document.getElementById("phone-upload-input");
+    const btnPhoneMkdir = document.getElementById("btn-phone-mkdir");
+    const btnSyncNow = document.getElementById("btn-sync-now");
+    const btnOpenSync = document.getElementById("btn-open-sync");
+    const syncFolderMeta = document.getElementById("sync-folder-meta");
+    const previewModal = document.getElementById("preview-modal");
+    const previewModalTitle = document.getElementById("preview-modal-title");
+    const previewModalBody = document.getElementById("preview-modal-body");
+    const previewModalDownload = document.getElementById("preview-modal-download");
+    const btnMicStart = document.getElementById("btn-mic-start");
+    const btnMicStop = document.getElementById("btn-mic-stop");
+    const micStatusLabel = document.getElementById("mic-status-label");
+    const micVuFill = document.getElementById("mic-vu-fill");
+    const micSinkSelect = document.getElementById("mic-sink-select");
+    const webcamFpsEl = document.getElementById("webcam-fps");
+    const p2pToolbar = document.getElementById("p2p-toolbar");
+    const p2pMonitorBar = document.getElementById("p2p-monitor-bar");
+    const p2pFpsSelect = document.getElementById("p2p-fps-select");
+    const btnP2pAnnotate = document.getElementById("btn-p2p-annotate");
+    const btnP2pClearAnn = document.getElementById("btn-p2p-clear-ann");
+    const p2pCanvas = document.getElementById("p2p-canvas");
 
     const I18N = ${JSON.stringify(TRANSLATIONS)};
     const LANG_LIST = ${JSON.stringify(SUPPORTED_LANGUAGES)};
@@ -2031,9 +2213,48 @@ export function renderDashboardHtml({
     let lastP2pSeq = 0;
     let lastWebcamActive = false;
     let webcamPullTimer = null;
+    let webcamFrameCount = 0;
+    let webcamFpsStart = Date.now();
     let lastSmsStatusTs = 0;
+    let lastPhonePreviewSeq = 0;
+    let waitingPhonePreview = false;
+    let p2pAnnotateMode = false;
+    let p2pAnnotateColor = "#EF4444";
+    let p2pStrokePoints = [];
+    let p2pAllStrokes = [];
+    let micAudioEs = null;
+    let micAudioCtx = null;
+    let micNextTime = 0;
     let currentRinger = "normal";
     let webcamFacing = "back";
+
+    function isPreviewable(name) {
+      return /\.(png|jpe?g|webp|gif|bmp|svg|pdf|txt|md|json|js|mjs|ts|py|rs|kt|dart|html|css|csv|log|xml|ya?ml)$/i.test(String(name || ""));
+    }
+
+    async function renderPreviewInModal(url, name, mimeHint) {
+      previewModalTitle.textContent = name || "Preview";
+      previewModalDownload.href = url;
+      previewModalDownload.setAttribute("download", name || "file");
+      previewModalDownload.classList.remove("hidden");
+      previewModal.classList.remove("hidden");
+      const lower = String(name || "").toLowerCase();
+      const mime = String(mimeHint || "");
+      if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|svg)$/.test(lower)) {
+        previewModalBody.innerHTML = '<img src="' + esc(url) + '" alt="' + esc(name) + '" />';
+      } else if (mime === "application/pdf" || lower.endsWith(".pdf")) {
+        previewModalBody.innerHTML = '<iframe src="' + esc(url) + '"></iframe>';
+      } else {
+        previewModalBody.innerHTML = '<p class="empty-line">Loading text...</p>';
+        try {
+          const r = await fetch(url);
+          const txt = await r.text();
+          previewModalBody.innerHTML = "<pre>" + esc(txt.slice(0, 120000)) + "</pre>";
+        } catch {
+          previewModalBody.innerHTML = '<p class="empty-line">Unable to preview this file.</p>';
+        }
+      }
+    }
 
     function scheduleWebcamPull(delayMs) {
       if (webcamPullTimer) {
@@ -2047,11 +2268,78 @@ export function renderDashboardHtml({
       }, delayMs);
     }
     webcamImg.addEventListener("load", () => {
-      if (lastWebcamActive) scheduleWebcamPull(45);
+      if (!lastWebcamActive) return;
+      webcamFrameCount += 1;
+      const dt = (Date.now() - webcamFpsStart) / 1000;
+      if (dt >= 1.0) {
+        if (webcamFpsEl) webcamFpsEl.textContent = Math.round(webcamFrameCount / dt) + " FPS";
+        webcamFrameCount = 0;
+        webcamFpsStart = Date.now();
+      }
+      scheduleWebcamPull(25);
     });
     webcamImg.addEventListener("error", () => {
-      if (lastWebcamActive) scheduleWebcamPull(240);
+      if (lastWebcamActive) scheduleWebcamPull(220);
     });
+
+    function startMicAudioPlayback() {
+      if (micAudioEs) return;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        micAudioCtx = new AudioCtx({ sampleRate: 16000 });
+        if (micSinkSelect && micSinkSelect.value && typeof micAudioCtx.setSinkId === "function") {
+          micAudioCtx.setSinkId(micSinkSelect.value).catch(() => {});
+        }
+        micNextTime = micAudioCtx.currentTime;
+        micAudioEs = new EventSource("/api/mic-audio-stream");
+        micAudioEs.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (micVuFill) micVuFill.style.width = Math.min(100, Math.round((msg.rms || 0) * 180)) + "%";
+            if (!msg.pcm_b64 || !micAudioCtx) return;
+            const bin = atob(msg.pcm_b64);
+            const len = bin.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+            const view = new DataView(bytes.buffer);
+            const samples = Math.floor(len / 2);
+            const audioBuf = micAudioCtx.createBuffer(1, samples, 16000);
+            const ch = audioBuf.getChannelData(0);
+            for (let i = 0; i < samples; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+            const src = micAudioCtx.createBufferSource();
+            src.buffer = audioBuf;
+            src.connect(micAudioCtx.destination);
+            const now = micAudioCtx.currentTime;
+            if (micNextTime < now || micNextTime > now + 0.35) micNextTime = now + 0.02;
+            src.start(micNextTime);
+            micNextTime += audioBuf.duration;
+          } catch {}
+        };
+      } catch {}
+    }
+
+    function stopMicAudioPlayback() {
+      if (micAudioEs) {
+        try { micAudioEs.close(); } catch {}
+        micAudioEs = null;
+      }
+      if (micAudioCtx) {
+        try { micAudioCtx.close(); } catch {}
+        micAudioCtx = null;
+      }
+      if (micVuFill) micVuFill.style.width = "0%";
+    }
+
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
+      navigator.mediaDevices.enumerateDevices().then((devs) => {
+        const outs = devs.filter((d) => d.kind === "audiooutput");
+        if (outs.length > 0 && micSinkSelect) {
+          micSinkSelect.innerHTML = '<option value="">Default PC Output</option>' +
+            outs.map((d) => '<option value="' + esc(d.deviceId) + '">' + esc(d.label || "Audio Output") + "</option>").join("");
+        }
+      }).catch(() => {});
+    }
 
     function tr(key) {
       return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
@@ -2376,7 +2664,8 @@ export function renderDashboardHtml({
         btnAttach, btnSendClip, btnSendClipImg, btnTorch, btnRinger,
         btnDialToggle, btnStartMirror, btnStopMirror,
         btnSmsRefresh, btnSmsSend, btnPhoneBack, btnPhoneHome, btnPhoneRecents, btnPhoneType,
-        btnCamStart, btnCamFlip, btnCamStop
+        btnCamStart, btnCamFlip, btnCamStop, btnMicStart, btnMicStop,
+        btnPhoneUpload, btnPhoneMkdir, btnSyncNow
       ].forEach((b) => {
         if (b) b.disabled = !isOnline;
       });
@@ -2393,7 +2682,30 @@ export function renderDashboardHtml({
       if (st.automations) {
         chkLanE2e.checked = Boolean(st.automations.lanEncryption);
         chkAutoBackup.checked = Boolean(st.automations.autoPhotoBackup);
+        if (chkAutoSync) chkAutoSync.checked = Boolean(st.automations.autoSyncFolder);
         chkBatFull.checked = Boolean(st.automations.batteryFullAlert);
+      }
+
+      // Sync folder card meta
+      if (st.syncFolder && syncFolderMeta) {
+        const s = st.syncFolder;
+        syncFolderMeta.textContent = "Downloads/Kairo/Sync · " + (s.enabled ? "Active" : "Off") + " · " + (s.fileCount || 0) + " file(s)" + (s.lastSyncTs ? " · " + fmtTime(s.lastSyncTs) : "");
+      }
+
+      // Phone Mic Live Playback + Status
+      if (st.micActive) {
+        if (micStatusLabel) micStatusLabel.textContent = "Phone Mic Live (16 kHz PCM)";
+        startMicAudioPlayback();
+      } else {
+        if (micStatusLabel) micStatusLabel.textContent = st.pcAudioActive ? "Streaming PC Audio to Phone" : "Mic idle";
+        stopMicAudioPlayback();
+      }
+
+      // Instant Phone File Preview modal update
+      if (waitingPhonePreview && st.phonePreviewSeq && st.phonePreviewSeq !== lastPhonePreviewSeq && st.phonePreviewMeta) {
+        lastPhonePreviewSeq = st.phonePreviewSeq;
+        waitingPhonePreview = false;
+        renderPreviewInModal("/api/phone-preview-blob?s=" + st.phonePreviewSeq, st.phonePreviewMeta.name, st.phonePreviewMeta.mime);
       }
 
       // SMS status feedback
@@ -2454,15 +2766,27 @@ export function renderDashboardHtml({
         webcamEmpty.classList.remove("hidden");
       }
 
-      // AnyDesk PC -> PC Remote Desktop viewer
+      // AnyDesk PC -> PC Remote Desktop viewer (with Multi-Monitor + FPS + Live Annotation)
       if (st.p2p) {
         const p2pOn = Boolean(st.p2p.connected);
         btnP2pDisconnect.classList.toggle("hidden", !p2pOn);
         btnP2pFile.classList.toggle("hidden", !p2pOn);
         p2pTypeForm.classList.toggle("hidden", !p2pOn);
+        if (p2pToolbar) p2pToolbar.classList.toggle("hidden", !p2pOn);
+        if (p2pCanvas) p2pCanvas.classList.toggle("hidden", !p2pOn);
         p2pStatusText.textContent = p2pOn
           ? "Connected to " + st.p2p.hostName + " (" + st.p2p.host + ") · AES-256-GCM"
           : "Not connected · AES-256-GCM encrypted";
+        if (p2pOn && Array.isArray(st.p2p.monitors) && p2pMonitorBar) {
+          p2pMonitorBar.innerHTML = st.p2p.monitors
+            .map((m) => '<button type="button" class="mini-pill' + (m.index === st.p2p.activeMonitor ? " on" : "") + '" data-p2p-mon="' + m.index + '">' + esc(m.name || ("Monitor " + (m.index + 1))) + "</button>")
+            .join("");
+          p2pMonitorBar.querySelectorAll("[data-p2p-mon]").forEach((b) => {
+            b.addEventListener("click", () => {
+              sendP2p("pc_remote_config", { monitor_index: Number(b.getAttribute("data-p2p-mon")) });
+            });
+          });
+        }
         if (p2pOn && st.p2p.frameSeq && st.p2p.frameSeq !== lastP2pSeq) {
           lastP2pSeq = st.p2p.frameSeq;
           p2pEmpty.classList.add("hidden");
@@ -2471,6 +2795,7 @@ export function renderDashboardHtml({
         } else if (!p2pOn) {
           p2pImg.classList.add("hidden");
           p2pEmpty.classList.remove("hidden");
+          p2pAllStrokes = [];
         }
         const disc = st.p2p.discovered || [];
         if (disc.length > 0) {
@@ -2701,8 +3026,11 @@ export function renderDashboardHtml({
               '<div class="file-meta">' + (f.is_dir ? "Folder" : esc(fmtSize(f.size))) + "</div>" +
               "</div>" +
               (f.is_dir
-                ? '<button type="button" class="text-link" data-open-dir="' + esc(f.path) + '">Open</button>'
-                : '<button type="button" class="text-link" data-pull-path="' + esc(f.path) + '" data-pull-name="' + esc(f.name) + '">Download</button>') +
+                ? '<div style="display:flex;gap:10px;flex-shrink:0;"><button type="button" class="text-link" data-open-dir="' + esc(f.path) + '">Open</button><button type="button" class="text-link" data-rename-path="' + esc(f.path) + '" data-rename-old="' + esc(f.name) + '">Rename</button></div>'
+                : '<div style="display:flex;gap:10px;flex-shrink:0;">' +
+                  (isPreviewable(f.name) ? '<button type="button" class="text-link" data-preview-phone="' + esc(f.path) + '" data-preview-name="' + esc(f.name) + '">Preview</button>' : "") +
+                  '<button type="button" class="text-link" data-rename-path="' + esc(f.path) + '" data-rename-old="' + esc(f.name) + '">Rename</button>' +
+                  '<button type="button" class="text-link" data-pull-path="' + esc(f.path) + '" data-pull-name="' + esc(f.name) + '">Download</button></div>') +
               "</div>"
           )
           .join("");
@@ -2715,6 +3043,37 @@ export function renderDashboardHtml({
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ dir: targetDir }),
+            });
+          });
+        });
+        phoneFilesList.querySelectorAll("[data-preview-phone]").forEach((b) => {
+          b.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const p = b.getAttribute("data-preview-phone");
+            const n = b.getAttribute("data-preview-name");
+            waitingPhonePreview = true;
+            previewModalTitle.textContent = n || "Preview";
+            previewModalDownload.classList.add("hidden");
+            previewModalBody.innerHTML = '<p class="empty-line">Loading preview from phone...</p>';
+            previewModal.classList.remove("hidden");
+            fetch("/api/preview-phone-file", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ path: p, name: n }),
+            });
+          });
+        });
+        phoneFilesList.querySelectorAll("[data-rename-path]").forEach((b) => {
+          b.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const p = b.getAttribute("data-rename-path");
+            const oldName = b.getAttribute("data-rename-old") || "";
+            const next = window.prompt("New name:", oldName);
+            if (!next || !next.trim() || next.trim() === oldName) return;
+            fetch("/api/phone-rename", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ path: p, newName: next.trim(), dir: curDir }),
             });
           });
         });
@@ -2805,12 +3164,19 @@ export function renderDashboardHtml({
               '<div class="file-name" title="' + esc(f.name) + '">' + esc(f.name) + "</div>" +
               '<div class="file-meta">' + esc(fmtSize(f.size)) + (f.ts ? " &middot; " + esc(fmtTime(f.ts)) : "") + "</div>" +
               "</div>" +
+              (isPreviewable(f.name) ? '<button type="button" class="text-link" data-preview-local="' + esc(f.name) + '">Preview</button>' : "") +
               (isImg ? '<button type="button" class="text-link" data-copy-img="' + esc(f.name) + '">Copy Img</button>' : "") +
               '<a class="text-link" href="/files/' + encodeURIComponent(f.name) + '" download>' + esc(tr("save")) + "</a>" +
               "</div>"
             );
           })
           .join("");
+        overviewFiles.querySelectorAll("[data-preview-local]").forEach((b) => {
+          b.addEventListener("click", () => {
+            const name = b.getAttribute("data-preview-local") || "";
+            renderPreviewInModal("/api/preview-local?name=" + encodeURIComponent(name), name, "");
+          });
+        });
         overviewFiles.querySelectorAll("[data-copy-img]").forEach((b) => {
           b.addEventListener("click", () => {
             fetch("/api/copy-image-to-clipboard", {
@@ -2916,6 +3282,143 @@ export function renderDashboardHtml({
     document.getElementById("btn-note-qr").addEventListener("click", () => openQrModalFor(sharedNotesInput.value));
     document.getElementById("btn-close-qr-modal").addEventListener("click", () => qrModal.classList.add("hidden"));
     qrModal.addEventListener("click", (e) => { if (e.target === qrModal) qrModal.classList.add("hidden"); });
+
+    document.getElementById("btn-close-preview-modal").addEventListener("click", () => {
+      waitingPhonePreview = false;
+      previewModal.classList.add("hidden");
+      previewModalBody.innerHTML = "";
+    });
+    previewModal.addEventListener("click", (e) => {
+      if (e.target === previewModal) {
+        waitingPhonePreview = false;
+        previewModal.classList.add("hidden");
+        previewModalBody.innerHTML = "";
+      }
+    });
+
+    // Direct Upload, New Folder & Auto-Sync Folder controls
+    btnPhoneUpload.addEventListener("click", () => phoneUploadInput.click());
+    phoneUploadInput.addEventListener("change", async () => {
+      const files = Array.from(phoneUploadInput.files || []);
+      const curDir = (lastState && lastState.phoneFilesDir) || "Download";
+      for (const f of files) {
+        await fetch("/api/phone-upload-to-dir", {
+          method: "POST",
+          headers: {
+            "x-file-name": encodeURIComponent(f.name),
+            "x-target-dir": encodeURIComponent(curDir),
+          },
+          body: f,
+        });
+      }
+      phoneUploadInput.value = "";
+      setTimeout(() => {
+        fetch("/api/browse-phone", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dir: curDir }),
+        });
+      }, 900);
+    });
+    btnPhoneMkdir.addEventListener("click", () => {
+      const name = window.prompt("New folder name:");
+      if (!name || !name.trim()) return;
+      const curDir = (lastState && lastState.phoneFilesDir) || "Download";
+      fetch("/api/phone-mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dir: curDir, name: name.trim() }),
+      });
+    });
+    btnSyncNow.addEventListener("click", () => fetch("/api/sync-now", { method: "POST" }));
+    btnOpenSync.addEventListener("click", () => fetch("/api/open-sync-folder", { method: "POST" }));
+
+    // Wireless Phone Microphone controls
+    btnMicStart.addEventListener("click", () => {
+      startMicAudioPlayback();
+      fetch("/api/phone-mic", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start" }) });
+    });
+    btnMicStop.addEventListener("click", () => {
+      stopMicAudioPlayback();
+      fetch("/api/phone-mic", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) });
+    });
+    micSinkSelect.addEventListener("change", () => {
+      if (micAudioCtx && typeof micAudioCtx.setSinkId === "function") {
+        micAudioCtx.setSinkId(micSinkSelect.value || "").catch(() => {});
+      }
+    });
+
+    // AnyDesk PC -> PC FPS & Live Screen Annotation Canvas
+    function redrawP2pCanvas() {
+      if (!p2pCanvas) return;
+      const rect = p2pImg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      if (p2pCanvas.width !== Math.round(rect.width) || p2pCanvas.height !== Math.round(rect.height)) {
+        p2pCanvas.width = Math.round(rect.width);
+        p2pCanvas.height = Math.round(rect.height);
+      }
+      const ctx = p2pCanvas.getContext("2d");
+      ctx.clearRect(0, 0, p2pCanvas.width, p2pCanvas.height);
+      ctx.lineWidth = 4;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (const s of p2pAllStrokes) {
+        if (!s.points || s.points.length < 2) continue;
+        ctx.strokeStyle = s.color || "#EF4444";
+        ctx.beginPath();
+        ctx.moveTo(s.points[0].x * p2pCanvas.width, s.points[0].y * p2pCanvas.height);
+        for (let i = 1; i < s.points.length; i++) {
+          ctx.lineTo(s.points[i].x * p2pCanvas.width, s.points[i].y * p2pCanvas.height);
+        }
+        ctx.stroke();
+      }
+    }
+    p2pFpsSelect.addEventListener("change", () => {
+      sendP2p("pc_remote_config", { fps: Number(p2pFpsSelect.value || 20) });
+    });
+    btnP2pAnnotate.addEventListener("click", () => {
+      p2pAnnotateMode = !p2pAnnotateMode;
+      btnP2pAnnotate.classList.toggle("on", p2pAnnotateMode);
+      btnP2pAnnotate.textContent = p2pAnnotateMode ? "Annotate: On" : "Annotate: Off";
+      p2pCanvas.classList.toggle("drawing", p2pAnnotateMode);
+      redrawP2pCanvas();
+    });
+    document.querySelectorAll("[data-ann-color]").forEach((b) => {
+      b.addEventListener("click", () => {
+        p2pAnnotateColor = b.getAttribute("data-ann-color") || "#EF4444";
+        document.querySelectorAll("[data-ann-color]").forEach((x) => x.classList.toggle("on", x === b));
+      });
+    });
+    btnP2pClearAnn.addEventListener("click", () => {
+      p2pAllStrokes = [];
+      redrawP2pCanvas();
+      sendP2p("annotate_clear", {});
+    });
+    let isDrawingAnn = false;
+    p2pCanvas.addEventListener("pointerdown", (e) => {
+      if (!p2pAnnotateMode) return;
+      isDrawingAnn = true;
+      const r = p2pCanvas.getBoundingClientRect();
+      p2pStrokePoints = [{ x: (e.clientX - r.left) / Math.max(1, r.width), y: (e.clientY - r.top) / Math.max(1, r.height) }];
+      p2pAllStrokes.push({ color: p2pAnnotateColor, points: p2pStrokePoints });
+      redrawP2pCanvas();
+    });
+    p2pCanvas.addEventListener("pointermove", (e) => {
+      if (!isDrawingAnn) return;
+      const r = p2pCanvas.getBoundingClientRect();
+      p2pStrokePoints.push({ x: (e.clientX - r.left) / Math.max(1, r.width), y: (e.clientY - r.top) / Math.max(1, r.height) });
+      redrawP2pCanvas();
+    });
+    const finishAnnStroke = () => {
+      if (!isDrawingAnn) return;
+      isDrawingAnn = false;
+      if (p2pStrokePoints.length >= 2) {
+        sendP2p("annotate_stroke", { color: p2pAnnotateColor, points: p2pStrokePoints });
+      }
+      p2pStrokePoints = [];
+    };
+    p2pCanvas.addEventListener("pointerup", finishAnnStroke);
+    p2pCanvas.addEventListener("pointerleave", finishAnnStroke);
 
     filesSearch.addEventListener("input", () => renderReceivedFilesList(lastState ? lastState.receivedFiles : []));
     document.querySelectorAll("[data-file-filter]").forEach((b) => {
@@ -3093,11 +3596,13 @@ export function renderDashboardHtml({
       body: JSON.stringify({
         lanEncryption: chkLanE2e.checked,
         autoPhotoBackup: chkAutoBackup.checked,
+        autoSyncFolder: chkAutoSync ? chkAutoSync.checked : false,
         batteryFullAlert: chkBatFull.checked,
       }),
     });
     chkLanE2e.addEventListener("change", pushAutomations);
     chkAutoBackup.addEventListener("change", pushAutomations);
+    if (chkAutoSync) chkAutoSync.addEventListener("change", pushAutomations);
     chkBatFull.addEventListener("change", pushAutomations);
 
     btnCopyLatest.addEventListener("click", () => {

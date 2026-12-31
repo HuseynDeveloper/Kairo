@@ -21,10 +21,15 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.ImageReader
+import android.media.MediaRecorder
 import android.media.Ringtone
 import android.media.RingtoneManager
+import java.security.MessageDigest
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -87,6 +92,12 @@ class MainActivity : FlutterActivity() {
     private var webcamThread: HandlerThread? = null
     private var lastCamSentMs: Long = 0L
     private val reqSmsPerm = 4814
+    private val reqAudioPerm = 4815
+
+    @Volatile private var micStreaming = false
+    private var micRecord: AudioRecord? = null
+    private var micThread: Thread? = null
+    private var pcAudioTrack: AudioTrack? = null
 
     private val allowedFolders = setOf("Download", "DCIM", "Documents", "Pictures")
 
@@ -357,6 +368,73 @@ class MainActivity : FlutterActivity() {
                     val addr = call.argument<String>("address") ?: ""
                     val body = call.argument<String>("body") ?: ""
                     result.success(sendSmsMessage(addr, body))
+                }
+                "startPhoneMic" -> {
+                    result.success(startPhoneMicStream())
+                }
+                "stopPhoneMic" -> {
+                    stopPhoneMicStream()
+                    result.success(true)
+                }
+                "startPcAudioPlayer" -> {
+                    result.success(startPcAudioPlayer())
+                }
+                "feedPcAudioChunk" -> {
+                    val b64 = call.argument<String>("pcm_b64") ?: ""
+                    feedPcAudioChunk(b64)
+                    result.success(true)
+                }
+                "stopPcAudioPlayer" -> {
+                    stopPcAudioPlayer()
+                    result.success(true)
+                }
+                "createSafeFolder" -> {
+                    val dir = call.argument<String>("dir") ?: "Download"
+                    val name = call.argument<String>("name") ?: ""
+                    result.success(createSafeFolder(dir, name))
+                }
+                "renameSafeEntry" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val newName = call.argument<String>("newName") ?: ""
+                    result.success(renameSafeEntry(path, newName))
+                }
+                "writeSafeFile" -> {
+                    val dir = call.argument<String>("dir") ?: "Download"
+                    val name = call.argument<String>("name") ?: ""
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (bytes == null) {
+                        result.success(false)
+                    } else {
+                        Thread {
+                            val ok = writeSafeFile(dir, name, bytes)
+                            mainHandler.post { result.success(ok) }
+                        }.start()
+                    }
+                }
+                "listSyncFolder" -> {
+                    Thread {
+                        val items = listSyncFolderEntries()
+                        mainHandler.post { result.success(items) }
+                    }.start()
+                }
+                "readSyncFile" -> {
+                    val name = call.argument<String>("name") ?: ""
+                    Thread {
+                        val bytes = readSyncFileBytes(name)
+                        mainHandler.post { result.success(bytes) }
+                    }.start()
+                }
+                "writeSyncFile" -> {
+                    val name = call.argument<String>("name") ?: ""
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (bytes == null) {
+                        result.success(false)
+                    } else {
+                        Thread {
+                            val ok = writeSyncFileBytes(name, bytes)
+                            mainHandler.post { result.success(ok) }
+                        }.start()
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -1098,7 +1176,7 @@ class MainActivity : FlutterActivity() {
                 val img = rdr.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
                     val now = System.currentTimeMillis()
-                    if (now - lastCamSentMs < 110L) return@setOnImageAvailableListener
+                    if (now - lastCamSentMs < 55L) return@setOnImageAvailableListener
                     lastCamSentMs = now
                     val buf = img.planes[0].buffer
                     val bytes = ByteArray(buf.remaining())
@@ -1241,6 +1319,291 @@ class MainActivity : FlutterActivity() {
             mapOf("ok" to true, "error" to "")
         } catch (e: Exception) {
             mapOf("ok" to false, "error" to (e.message ?: "SMS send failed"))
+        }
+    }
+
+    private fun startPhoneMicStream(): Boolean {
+        stopPhoneMicStream()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), reqAudioPerm)
+            return false
+        }
+        return try {
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+            val rec = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                return false
+            }
+            micRecord = rec
+            micStreaming = true
+            rec.startRecording()
+            micThread = Thread {
+                val buf = ByteArray(3200) // ~100ms at 16kHz 16-bit mono
+                while (micStreaming) {
+                    val n = try {
+                        rec.read(buf, 0, buf.size)
+                    } catch (_: Exception) {
+                        -1
+                    }
+                    if (n <= 0) break
+                    var sumSq = 0.0
+                    var i = 0
+                    while (i + 1 < n) {
+                        val s = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toDouble() / 32768.0
+                        sumSq += s * s
+                        i += 2
+                    }
+                    val rms = Math.sqrt(sumSq / (n / 2).coerceAtLeast(1)).coerceIn(0.0, 1.0)
+                    val slice = if (n == buf.size) buf else buf.copyOf(n)
+                    val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                    mainHandler.post {
+                        methodChannel?.invokeMethod("onMicChunk", mapOf("pcm_b64" to b64, "rms" to rms))
+                    }
+                }
+            }.apply { start() }
+            true
+        } catch (_: Exception) {
+            stopPhoneMicStream()
+            false
+        }
+    }
+
+    private fun stopPhoneMicStream() {
+        micStreaming = false
+        try { micRecord?.stop() } catch (_: Exception) {}
+        try { micRecord?.release() } catch (_: Exception) {}
+        micRecord = null
+        micThread = null
+    }
+
+    private fun startPcAudioPlayer(): Boolean {
+        stopPcAudioPlayer()
+        return try {
+            val sampleRate = 16000
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(6400)
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+            pcAudioTrack = track
+            true
+        } catch (_: Exception) {
+            stopPcAudioPlayer()
+            false
+        }
+    }
+
+    private fun feedPcAudioChunk(b64: String) {
+        val track = pcAudioTrack ?: return
+        if (b64.isEmpty()) return
+        try {
+            val pcm = Base64.decode(b64, Base64.DEFAULT)
+            if (pcm.isNotEmpty()) {
+                track.write(pcm, 0, pcm.size)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun stopPcAudioPlayer() {
+        try { pcAudioTrack?.pause() } catch (_: Exception) {}
+        try { pcAudioTrack?.flush() } catch (_: Exception) {}
+        try { pcAudioTrack?.stop() } catch (_: Exception) {}
+        try { pcAudioTrack?.release() } catch (_: Exception) {}
+        pcAudioTrack = null
+    }
+
+    private fun resolveSafeDirectory(rawDir: String): File? {
+        val (rootName, subParts) = normalizeSafeRelPath(rawDir)
+        val base = resolvePublicRoot(rootName)
+        var target = base
+        for (seg in subParts) target = File(target, seg)
+        val baseCanon = base.canonicalPath
+        val targetCanon = target.canonicalPath
+        if (targetCanon != baseCanon && !targetCanon.startsWith(baseCanon + File.separator)) return null
+        return target
+    }
+
+    private fun sanitizeSingleSegment(raw: String): String {
+        val clean = raw.replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1f]"), "_").trim()
+        if (clean.isEmpty() || clean == "." || clean == "..") return ""
+        return clean.take(120)
+    }
+
+    private fun createSafeFolder(dirRelPath: String, rawFolderName: String): Boolean {
+        val safeName = sanitizeSingleSegment(rawFolderName)
+        if (safeName.isEmpty()) return false
+        return try {
+            val parent = resolveSafeDirectory(dirRelPath) ?: return false
+            val target = File(parent, safeName)
+            if (!target.canonicalPath.startsWith(parent.canonicalPath + File.separator)) return false
+            target.mkdirs() || target.isDirectory
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun renameSafeEntry(relPath: String, rawNewName: String): Boolean {
+        val safeNew = sanitizeSingleSegment(rawNewName)
+        if (safeNew.isEmpty()) return false
+        val cleaned = relPath.replace("\\", "/").trim().trim('/')
+        val parts = cleaned.split("/").filter { it.isNotBlank() }
+        if (parts.size < 2 || !allowedFolders.contains(parts[0])) return false
+        if (parts.any { it == "." || it == ".." || it.contains('\u0000') }) return false
+        return try {
+            val base = resolvePublicRoot(parts[0])
+            var src = base
+            for (seg in parts.drop(1)) src = File(src, seg)
+            if (!src.canonicalPath.startsWith(base.canonicalPath + File.separator)) return false
+            val parent = src.parentFile ?: return false
+            val dst = File(parent, safeNew)
+            if (!dst.canonicalPath.startsWith(base.canonicalPath + File.separator)) return false
+            if (dst.exists()) return false
+            src.renameTo(dst)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun writeSafeFile(dirRelPath: String, rawFileName: String, bytes: ByteArray): Boolean {
+        val safeName = sanitizeSingleSegment(rawFileName)
+        if (safeName.isEmpty() || bytes.size > 50 * 1024 * 1024) return false
+        return try {
+            val dir = resolveSafeDirectory(dirRelPath) ?: return false
+            if (!dir.exists()) dir.mkdirs()
+            val out = File(dir, safeName)
+            if (!out.canonicalPath.startsWith(dir.canonicalPath + File.separator)) return false
+            try {
+                FileOutputStream(out).use { it.write(bytes) }
+                true
+            } catch (_: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Kairo")
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                    true
+                } else {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getSyncDirectory(): File {
+        val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = File(File(dl, "Kairo"), "Sync")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun sha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(16384)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return bytesToHex(md.digest())
+    }
+
+    private fun listSyncFolderEntries(): List<Map<String, Any>> {
+        val out = mutableListOf<Map<String, Any>>()
+        try {
+            val dir = getSyncDirectory()
+            val files = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") && it.length() <= 20 * 1024 * 1024 }
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            for (f in files.take(80)) {
+                out.add(
+                    mapOf(
+                        "name" to f.name,
+                        "size" to f.length(),
+                        "mtime" to f.lastModified(),
+                        "sha256" to sha256Hex(f)
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun readSyncFileBytes(rawName: String): ByteArray? {
+        val safe = sanitizeSingleSegment(rawName)
+        if (safe.isEmpty()) return null
+        return try {
+            val dir = getSyncDirectory()
+            val f = File(dir, safe)
+            if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) return null
+            if (!f.isFile || f.length() > 20 * 1024 * 1024) return null
+            f.readBytes()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeSyncFileBytes(rawName: String, bytes: ByteArray): Boolean {
+        val safe = sanitizeSingleSegment(rawName)
+        if (safe.isEmpty() || bytes.size > 20 * 1024 * 1024) return false
+        return try {
+            val dir = getSyncDirectory()
+            val f = File(dir, safe)
+            if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) return false
+            try {
+                FileOutputStream(f).use { it.write(bytes) }
+                true
+            } catch (_: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safe)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Kairo/Sync")
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                    true
+                } else {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 }

@@ -37,6 +37,32 @@ enum UserEvent {
 }
 
 #[cfg(target_os = "windows")]
+fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
 mod win_capture {
     use std::ffi::c_void;
     use std::io::{self, Write};
@@ -45,12 +71,42 @@ mod win_capture {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::base64_encode_bytes;
+
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
     const SRCCOPY: u32 = 0x00CC_0020;
     const PIXEL_FORMAT_24BPP_RGB: i32 = 0x0002_1808;
     const INTERPOLATION_MODE_BILINEAR: i32 = 3;
     const ENCODER_PARAM_TYPE_LONG: u32 = 4;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    #[derive(Clone)]
+    pub struct MonitorRect {
+        pub index: usize,
+        pub x: i32,
+        pub y: i32,
+        pub width: i32,
+        pub height: i32,
+        pub primary: bool,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -97,12 +153,21 @@ mod win_capture {
         parameter: [EncoderParameter; 1],
     }
 
+    type MonitorEnumProc = extern "system" fn(isize, isize, *mut Rect, isize) -> i32;
+
     #[link(name = "user32")]
     extern "system" {
-        fn SetProcessDPIAware() -> i32;
+        pub fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(hwnd: isize) -> isize;
         fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: isize,
+            lprc_clip: *const Rect,
+            lpfn_enum: MonitorEnumProc,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -186,29 +251,91 @@ mod win_capture {
         fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
     }
 
-    fn base64_encode(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
-        for chunk in input.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-            let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(triple & 0x3F) as usize] as char);
-            } else {
-                out.push('=');
+    extern "system" fn enum_mon_cb(
+        hmon: isize,
+        _hdc: isize,
+        _rect: *mut Rect,
+        data: isize,
+    ) -> i32 {
+        unsafe {
+            let list = &mut *(data as *mut Vec<MonitorRect>);
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let w = mi.rc_monitor.right - mi.rc_monitor.left;
+                let h = mi.rc_monitor.bottom - mi.rc_monitor.top;
+                if w > 0 && h > 0 {
+                    list.push(MonitorRect {
+                        index: list.len(),
+                        x: mi.rc_monitor.left,
+                        y: mi.rc_monitor.top,
+                        width: w,
+                        height: h,
+                        primary: (mi.dw_flags & MONITORINFOF_PRIMARY) != 0,
+                    });
+                }
             }
         }
-        out
+        1
+    }
+
+    pub fn enumerate_monitors() -> Vec<MonitorRect> {
+        unsafe {
+            let _ = SetProcessDPIAware();
+            let mut list: Vec<MonitorRect> = Vec::new();
+            let _ = EnumDisplayMonitors(
+                0,
+                ptr::null(),
+                enum_mon_cb,
+                &mut list as *mut Vec<MonitorRect> as isize,
+            );
+            if list.is_empty() {
+                let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+                let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
+                list.push(MonitorRect {
+                    index: 0,
+                    x: 0,
+                    y: 0,
+                    width: sw,
+                    height: sh,
+                    primary: true,
+                });
+            } else {
+                list.sort_by_key(|m| if m.primary { 0 } else { 1 });
+                for (i, m) in list.iter_mut().enumerate() {
+                    m.index = i;
+                }
+            }
+            list
+        }
+    }
+
+    pub fn run_list_monitors_cli() {
+        let mons = enumerate_monitors();
+        let mut json = String::from("[");
+        for (i, m) in mons.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"index\":{},\"name\":\"Monitor {}{}\",\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"primary\":{}}}",
+                m.index,
+                m.index + 1,
+                if m.primary { " (Primary)" } else { "" },
+                m.x,
+                m.y,
+                m.width,
+                m.height,
+                if m.primary { "true" } else { "false" }
+            ));
+        }
+        json.push_str("]\n");
+        let _ = io::stdout().write_all(json.as_bytes());
+        let _ = io::stdout().flush();
     }
 
     unsafe fn release_istream(stream: *mut c_void) {
@@ -221,9 +348,21 @@ mod win_capture {
         release_fn(stream);
     }
 
-    unsafe fn capture_jpeg_bytes(max_width: i32, quality: u32) -> Option<Vec<u8>> {
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+    fn fnv1a_hash(data: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let step = (data.len() / 512).max(1);
+        let mut i = 0;
+        while i < data.len() {
+            h ^= data[i] as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += step;
+        }
+        h ^ (data.len() as u64)
+    }
+
+    unsafe fn capture_jpeg_bytes(mon: &MonitorRect, max_width: i32, quality: u32) -> Option<Vec<u8>> {
+        let sw = mon.width;
+        let sh = mon.height;
         if sw <= 0 || sh <= 0 {
             return None;
         }
@@ -245,7 +384,7 @@ mod win_capture {
         }
 
         let old_obj = SelectObject(hdc_mem, hbm);
-        let blt_ok = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_screen, 0, 0, SRCCOPY);
+        let blt_ok = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_screen, mon.x, mon.y, SRCCOPY);
         SelectObject(hdc_mem, old_obj);
         DeleteDC(hdc_mem);
         ReleaseDC(0, hdc_screen);
@@ -324,9 +463,16 @@ mod win_capture {
         jpeg_out
     }
 
-    pub fn run_capture_cli(stream_mode: bool, max_width: i32, quality: u32, interval_ms: u64) {
+    pub fn run_capture_cli(
+        stream_mode: bool,
+        max_width: i32,
+        quality: u32,
+        interval_ms: u64,
+        monitor_idx: usize,
+    ) {
+        let mons = enumerate_monitors();
+        let mon = mons.get(monitor_idx).unwrap_or(&mons[0]).clone();
         unsafe {
-            let _ = SetProcessDPIAware();
             let input = GdiplusStartupInput {
                 gdiplus_version: 1,
                 debug_event_callback: 0,
@@ -339,16 +485,24 @@ mod win_capture {
             }
             let stdout = io::stdout();
             let mut out = stdout.lock();
-            let interval = Duration::from_millis(interval_ms.clamp(60, 1000));
+            let interval = Duration::from_millis(interval_ms.clamp(33, 1000));
+            let mut last_hash: u64 = 0;
+            let mut last_sent = Instant::now() - Duration::from_secs(10);
             loop {
                 let started = Instant::now();
-                if let Some(bytes) = capture_jpeg_bytes(max_width, quality) {
-                    let b64 = base64_encode(&bytes);
-                    if out.write_all(b64.as_bytes()).is_err()
-                        || out.write_all(b"\n").is_err()
-                        || out.flush().is_err()
-                    {
-                        break;
+                if let Some(bytes) = capture_jpeg_bytes(&mon, max_width, quality) {
+                    let h = fnv1a_hash(&bytes);
+                    let force_keyframe = last_sent.elapsed() >= Duration::from_millis(1800);
+                    if !stream_mode || h != last_hash || force_keyframe {
+                        last_hash = h;
+                        last_sent = Instant::now();
+                        let b64 = base64_encode_bytes(&bytes);
+                        if out.write_all(b64.as_bytes()).is_err()
+                            || out.write_all(b"\n").is_err()
+                            || out.flush().is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 if !stream_mode {
@@ -360,6 +514,614 @@ mod win_capture {
                 }
             }
             GdiplusShutdown(token);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_audio {
+    use std::ffi::c_void;
+    use std::io::{self, Write};
+    use std::ptr;
+    use std::slice;
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::base64_encode_bytes;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_MMDEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xBCDE_0395,
+        data2: 0xE52F,
+        data3: 0x467C,
+        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMMDEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xA956_64D2,
+        data2: 0x9614,
+        data3: 0x4F35,
+        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+    const IID_IAUDIO_CLIENT: Guid = Guid {
+        data1: 0x1CB9_AD4C,
+        data2: 0xDBFA,
+        data3: 0x4C32,
+        data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+    };
+    const IID_IAUDIO_CAPTURE_CLIENT: Guid = Guid {
+        data1: 0xC8AD_BD64,
+        data2: 0xE71E,
+        data3: 0x48A0,
+        data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
+    };
+
+    const CLSCTX_ALL: u32 = 23;
+    const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+    const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+    const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+    #[repr(C, packed)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    unsafe fn com_release(obj: *mut c_void) {
+        if obj.is_null() {
+            return;
+        }
+        let vtbl = *(obj as *const *const usize);
+        let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        f(obj);
+    }
+
+    pub fn run_audio_loopback_cli() {
+        unsafe {
+            let _ = CoInitializeEx(ptr::null_mut(), 0);
+            let mut enumerator: *mut c_void = ptr::null_mut();
+            if CoCreateInstance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enumerator,
+            ) < 0
+                || enumerator.is_null()
+            {
+                CoUninitialize();
+                return;
+            }
+
+            // IMMDeviceEnumerator::GetDefaultAudioEndpoint (vtable index 4)
+            let mut device: *mut c_void = ptr::null_mut();
+            let enum_vtbl = *(enumerator as *const *const usize);
+            let get_default: extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*enum_vtbl.add(4));
+            if get_default(enumerator, 0 /* eRender */, 0 /* eConsole */, &mut device) < 0
+                || device.is_null()
+            {
+                com_release(enumerator);
+                CoUninitialize();
+                return;
+            }
+
+            // IMMDevice::Activate (vtable index 3)
+            let mut audio_client: *mut c_void = ptr::null_mut();
+            let dev_vtbl = *(device as *const *const usize);
+            let activate: extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*dev_vtbl.add(3));
+            if activate(
+                device,
+                &IID_IAUDIO_CLIENT,
+                CLSCTX_ALL,
+                ptr::null_mut(),
+                &mut audio_client,
+            ) < 0
+                || audio_client.is_null()
+            {
+                com_release(device);
+                com_release(enumerator);
+                CoUninitialize();
+                return;
+            }
+
+            let ac_vtbl = *(audio_client as *const *const usize);
+            // IAudioClient::GetMixFormat (vtable index 8)
+            let mut mix_fmt_ptr: *mut WaveFormatEx = ptr::null_mut();
+            let get_mix: extern "system" fn(*mut c_void, *mut *mut WaveFormatEx) -> i32 =
+                std::mem::transmute(*ac_vtbl.add(8));
+            if get_mix(audio_client, &mut mix_fmt_ptr) < 0 || mix_fmt_ptr.is_null() {
+                com_release(audio_client);
+                com_release(device);
+                com_release(enumerator);
+                CoUninitialize();
+                return;
+            }
+
+            let src_rate = ptr::read_unaligned(ptr::addr_of!((*mix_fmt_ptr).n_samples_per_sec)) as usize;
+            let src_ch = ptr::read_unaligned(ptr::addr_of!((*mix_fmt_ptr).n_channels)) as usize;
+            let src_bits = ptr::read_unaligned(ptr::addr_of!((*mix_fmt_ptr).w_bits_per_sample));
+            let fmt_tag = ptr::read_unaligned(ptr::addr_of!((*mix_fmt_ptr).w_format_tag));
+            let is_float = fmt_tag == WAVE_FORMAT_IEEE_FLOAT || (fmt_tag == WAVE_FORMAT_EXTENSIBLE && src_bits == 32);
+
+            // IAudioClient::Initialize (vtable index 3)
+            let init_fn: extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                i64,
+                i64,
+                *const WaveFormatEx,
+                *const Guid,
+            ) -> i32 = std::mem::transmute(*ac_vtbl.add(3));
+            let hr_init = init_fn(
+                audio_client,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                2_000_000, // 200ms buffer
+                0,
+                mix_fmt_ptr,
+                ptr::null(),
+            );
+            CoTaskMemFree(mix_fmt_ptr as *mut c_void);
+            if hr_init < 0 {
+                com_release(audio_client);
+                com_release(device);
+                com_release(enumerator);
+                CoUninitialize();
+                return;
+            }
+
+            // IAudioClient::GetService (vtable index 14)
+            let mut capture_client: *mut c_void = ptr::null_mut();
+            let get_svc: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*ac_vtbl.add(14));
+            if get_svc(audio_client, &IID_IAUDIO_CAPTURE_CLIENT, &mut capture_client) < 0
+                || capture_client.is_null()
+            {
+                com_release(audio_client);
+                com_release(device);
+                com_release(enumerator);
+                CoUninitialize();
+                return;
+            }
+
+            // IAudioClient::Start (vtable index 10)
+            let start_fn: extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*ac_vtbl.add(10));
+            let stop_fn: extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*ac_vtbl.add(11));
+            if start_fn(audio_client) < 0 {
+                com_release(capture_client);
+                com_release(audio_client);
+                com_release(device);
+                com_release(enumerator);
+                CoUninitialize();
+                return;
+            }
+
+            let cap_vtbl = *(capture_client as *const *const usize);
+            let get_next_pkt: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                std::mem::transmute(*cap_vtbl.add(5));
+            let get_buf: extern "system" fn(
+                *mut c_void,
+                *mut *const u8,
+                *mut u32,
+                *mut u32,
+                *mut u64,
+                *mut u64,
+            ) -> i32 = std::mem::transmute(*cap_vtbl.add(3));
+            let rel_buf: extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(*cap_vtbl.add(4));
+
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            let mut pcm_acc: Vec<u8> = Vec::with_capacity(4096);
+            let step = (src_rate as f64 / 16000.0).max(1.0);
+            let mut phase: f64 = 0.0;
+            let ch = src_ch.max(1);
+
+            'outer: loop {
+                thread::sleep(Duration::from_millis(25));
+                let mut pkt_frames: u32 = 0;
+                while get_next_pkt(capture_client, &mut pkt_frames) >= 0 && pkt_frames > 0 {
+                    let mut data_ptr: *const u8 = ptr::null();
+                    let mut num_frames: u32 = 0;
+                    let mut flags: u32 = 0;
+                    let mut dev_pos: u64 = 0;
+                    let mut qpc_pos: u64 = 0;
+                    if get_buf(
+                        capture_client,
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        &mut dev_pos,
+                        &mut qpc_pos,
+                    ) < 0
+                    {
+                        break;
+                    }
+                    let nf = num_frames as usize;
+                    let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null();
+                    if !silent && nf > 0 {
+                        if is_float {
+                            let floats = slice::from_raw_parts(data_ptr as *const f32, nf * ch);
+                            while (phase as usize) < nf {
+                                let idx = phase as usize;
+                                let mut sum = 0.0f32;
+                                for c in 0..ch {
+                                    sum += floats[idx * ch + c];
+                                }
+                                let mono = (sum / (ch as f32)).clamp(-1.0, 1.0);
+                                let s16 = (mono * 32767.0) as i16;
+                                pcm_acc.extend_from_slice(&s16.to_le_bytes());
+                                phase += step;
+                            }
+                            phase -= nf as f64;
+                        } else if src_bits == 16 {
+                            let ints = slice::from_raw_parts(data_ptr as *const i16, nf * ch);
+                            while (phase as usize) < nf {
+                                let idx = phase as usize;
+                                let mut sum = 0i32;
+                                for c in 0..ch {
+                                    sum += ints[idx * ch + c] as i32;
+                                }
+                                let s16 = (sum / (ch as i32)).clamp(-32768, 32767) as i16;
+                                pcm_acc.extend_from_slice(&s16.to_le_bytes());
+                                phase += step;
+                            }
+                            phase -= nf as f64;
+                        }
+                    }
+                    let _ = rel_buf(capture_client, num_frames);
+
+                    // Emit ~100ms chunks (1600 samples = 3200 bytes)
+                    while pcm_acc.len() >= 3200 {
+                        let chunk: Vec<u8> = pcm_acc.drain(..3200).collect();
+                        let b64 = base64_encode_bytes(&chunk);
+                        if out.write_all(b64.as_bytes()).is_err()
+                            || out.write_all(b"\n").is_err()
+                            || out.flush().is_err()
+                        {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+
+            let _ = stop_fn(audio_client);
+            com_release(capture_client);
+            com_release(audio_client);
+            com_release(device);
+            com_release(enumerator);
+            CoUninitialize();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_annotate {
+    use std::io::{self, BufRead};
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+    use std::thread;
+
+    use crate::win_capture::{enumerate_monitors, Rect};
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const LWA_COLORKEY: u32 = 0x0000_0001;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const COLORKEY_RGB: u32 = 0x0001_0203;
+    const PS_SOLID: i32 = 0;
+
+    #[derive(Clone)]
+    struct Stroke {
+        colorref: u32,
+        points: Vec<(f32, f32)>,
+    }
+
+    static STROKES: OnceLock<Mutex<Vec<Stroke>>> = OnceLock::new();
+    static OVERLAY_SIZE: OnceLock<(i32, i32)> = OnceLock::new();
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: isize,
+        f_erase: i32,
+        rc_paint: Rect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    type WndProc = extern "system" fn(isize, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: WndProc,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(wc: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            hwnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: isize,
+        ) -> isize;
+        fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn BeginPaint(hwnd: isize, ps: *mut PaintStruct) -> isize;
+        fn EndPaint(hwnd: isize, ps: *const PaintStruct) -> i32;
+        fn FillRect(hdc: isize, lprc: *const Rect, hbr: isize) -> i32;
+        fn InvalidateRect(hwnd: isize, lp_rect: *const Rect, b_erase: i32) -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn PostQuitMessage(exit_code: i32);
+        fn GetMessageW(lp_msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+        fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+        fn SelectObject(hdc: isize, obj: isize) -> isize;
+        fn MoveToEx(hdc: isize, x: i32, y: i32, pt: *mut Point) -> i32;
+        fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
+        fn DeleteObject(obj: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    fn parse_hex_colorref(hex: &str) -> u32 {
+        let s = hex.trim().trim_start_matches('#');
+        if s.len() == 6 {
+            if let Ok(v) = u32::from_str_radix(s, 16) {
+                let r = (v >> 16) & 0xFF;
+                let g = (v >> 8) & 0xFF;
+                let b = v & 0xFF;
+                return (b << 16) | (g << 8) | r;
+            }
+        }
+        0x0044_44EF // Default vivid red (#EF4444 in BGR)
+    }
+
+    extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+        unsafe {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PaintStruct {
+                        hdc: 0,
+                        f_erase: 0,
+                        rc_paint: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                        f_restore: 0,
+                        f_inc_update: 0,
+                        rgb_reserved: [0; 32],
+                    };
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let (ow, oh) = *OVERLAY_SIZE.get().unwrap_or(&(1920, 1080));
+                    let full = Rect { left: 0, top: 0, right: ow, bottom: oh };
+                    let bg = CreateSolidBrush(COLORKEY_RGB);
+                    FillRect(hdc, &full, bg);
+                    DeleteObject(bg);
+
+                    if let Some(lock) = STROKES.get() {
+                        if let Ok(strokes) = lock.lock() {
+                            for st in strokes.iter() {
+                                if st.points.len() < 2 {
+                                    continue;
+                                }
+                                let pen = CreatePen(PS_SOLID, 5, st.colorref);
+                                let old = SelectObject(hdc, pen);
+                                let (x0, y0) = st.points[0];
+                                MoveToEx(
+                                    hdc,
+                                    (x0 * ow as f32).round() as i32,
+                                    (y0 * oh as f32).round() as i32,
+                                    ptr::null_mut(),
+                                );
+                                for &(nx, ny) in st.points.iter().skip(1) {
+                                    LineTo(
+                                        hdc,
+                                        (nx * ow as f32).round() as i32,
+                                        (ny * oh as f32).round() as i32,
+                                    );
+                                }
+                                SelectObject(hdc, old);
+                                DeleteObject(pen);
+                            }
+                        }
+                    }
+                    EndPaint(hwnd, &ps);
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    pub fn run_overlay_cli(monitor_idx: usize) {
+        let mons = enumerate_monitors();
+        let mon = mons.get(monitor_idx).unwrap_or(&mons[0]).clone();
+        let _ = STROKES.set(Mutex::new(Vec::new()));
+        let _ = OVERLAY_SIZE.set((mon.width, mon.height));
+
+        unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let cls: Vec<u16> = "KairoAnnotateOverlay\0".encode_utf16().collect();
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: 0,
+                h_cursor: 0,
+                hbr_background: 0,
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: cls.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                mon.x,
+                mon.y,
+                mon.width,
+                mon.height,
+                0,
+                0,
+                hinst,
+                0,
+            );
+            if hwnd == 0 {
+                return;
+            }
+            SetLayeredWindowAttributes(hwnd, COLORKEY_RGB, 255, LWA_COLORKEY);
+            InvalidateRect(hwnd, ptr::null(), 1);
+
+            thread::spawn(move || {
+                let stdin = io::stdin();
+                for line in stdin.lock().lines() {
+                    let Ok(l) = line else { break };
+                    let t = l.trim();
+                    if t == "QUIT" {
+                        break;
+                    } else if t == "CLEAR" {
+                        if let Some(lock) = STROKES.get() {
+                            if let Ok(mut v) = lock.lock() {
+                                v.clear();
+                            }
+                        }
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    } else if let Some(rest) = t.strip_prefix("STROKE|") {
+                        let mut parts = rest.splitn(2, '|');
+                        let color = parse_hex_colorref(parts.next().unwrap_or("#EF4444"));
+                        let pts_raw = parts.next().unwrap_or("");
+                        let mut pts = Vec::new();
+                        for pair in pts_raw.split(';') {
+                            let mut xy = pair.split(',');
+                            if let (Some(xs), Some(ys)) = (xy.next(), xy.next()) {
+                                if let (Ok(x), Ok(y)) = (xs.parse::<f32>(), ys.parse::<f32>()) {
+                                    pts.push((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+                                }
+                            }
+                        }
+                        if pts.len() >= 2 {
+                            if let Some(lock) = STROKES.get() {
+                                if let Ok(mut v) = lock.lock() {
+                                    v.push(Stroke { colorref: color, points: pts });
+                                    if v.len() > 80 {
+                                        v.remove(0);
+                                    }
+                                }
+                            }
+                            InvalidateRect(hwnd, ptr::null(), 1);
+                        }
+                    }
+                }
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            });
+
+            let mut msg = Msg {
+                hwnd: 0,
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+                l_private: 0,
+            };
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 }
@@ -458,6 +1220,7 @@ fn find_server_script() -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("pc-host").join("server.mjs"));
             if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("Resources").join("pc-host").join("server.mjs"));
                 candidates.push(parent.join("pc-host").join("server.mjs"));
                 if let Some(grand) = parent.parent() {
                     candidates.push(grand.join("pc-host").join("server.mjs"));
@@ -473,18 +1236,23 @@ fn find_server_script() -> Option<PathBuf> {
 }
 
 fn find_node_binary() -> PathBuf {
+    let bin_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let bundled = dir.join("runtime").join("node.exe");
+            let bundled = dir.join("runtime").join(bin_name);
             if bundled.is_file() {
                 return bundled;
             }
-            let beside = dir.join("node.exe");
+            let beside = dir.join(bin_name);
             if beside.is_file() {
                 return beside;
             }
             if let Some(parent) = dir.parent() {
-                let parent_bundled = parent.join("runtime").join("node.exe");
+                let res_bundled = parent.join("Resources").join("runtime").join(bin_name);
+                if res_bundled.is_file() {
+                    return res_bundled;
+                }
+                let parent_bundled = parent.join("runtime").join(bin_name);
                 if parent_bundled.is_file() {
                     return parent_bundled;
                 }
@@ -495,12 +1263,25 @@ fn find_node_binary() -> PathBuf {
 }
 
 fn webview_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("Kairo").join("WebView2");
         let _ = fs::create_dir_all(&dir);
         return dir;
     }
-    std::env::temp_dir().join("Kairo-WebView2")
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        let dir = PathBuf::from(home).join("Library").join("Application Support").join("Kairo").join("WebView");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = std::env::var("HOME") {
+        let dir = PathBuf::from(home).join(".local").join("share").join("Kairo").join("WebView");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    std::env::temp_dir().join("Kairo-WebView")
 }
 
 fn start_local_host_if_needed() -> Option<Child> {
@@ -532,14 +1313,17 @@ fn start_local_host_if_needed() -> Option<Child> {
     Some(child)
 }
 
+#[cfg(target_os = "windows")]
 fn allow_lan_firewall() {
     let ps_cmd = "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command \"netsh advfirewall firewall delete rule name=\\\"Kairo LAN TCP\\\" 2>$null; netsh advfirewall firewall delete rule name=\\\"Kairo LAN UDP\\\" 2>$null; netsh advfirewall firewall add rule name=\\\"Kairo LAN TCP\\\" dir=in action=allow protocol=TCP localport=48101,48102 profile=private,domain; netsh advfirewall firewall add rule name=\\\"Kairo LAN UDP\\\" dir=in action=allow protocol=UDP localport=48100 profile=private,domain\"'";
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd]);
-    #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let _ = cmd.spawn();
 }
+
+#[cfg(not(target_os = "windows"))]
+fn allow_lan_firewall() {}
 
 fn percent_encode_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len() * 2);
@@ -554,7 +1338,6 @@ fn percent_encode_filename(name: &str) -> String {
     out
 }
 
-/// Handles `Kairo.exe --send-file <path>` invoked from Windows Explorer right-click menu.
 fn send_file_cli(file_path: &Path) -> bool {
     if !file_path.is_file() {
         return false;
@@ -583,6 +1366,7 @@ fn send_file_cli(file_path: &Path) -> bool {
     stream.write_all(header.as_bytes()).is_ok() && stream.write_all(&bytes).is_ok()
 }
 
+#[cfg(target_os = "windows")]
 fn is_autostart_enabled() -> bool {
     let mut cmd = Command::new("reg");
     cmd.args([
@@ -591,11 +1375,25 @@ fn is_autostart_enabled() -> bool {
         "/v",
         "Kairo",
     ]);
-    #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+fn is_autostart_enabled() -> bool {
+    std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join("Library/LaunchAgents/app.kairo.desktop.plist").is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn is_autostart_enabled() -> bool {
+    std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".config/autostart/kairo.desktop").is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
 fn set_autostart(enable: bool) -> bool {
     let mut cmd = Command::new("reg");
     if enable {
@@ -624,24 +1422,60 @@ fn set_autostart(enable: bool) -> bool {
             "/f",
         ]);
     }
-    #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+fn set_autostart(enable: bool) -> bool {
+    let Ok(home) = std::env::var("HOME") else { return false };
+    let path = PathBuf::from(home).join("Library/LaunchAgents/app.kairo.desktop.plist");
+    if !enable {
+        return fs::remove_file(path).is_ok();
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let _ = fs::create_dir_all(path.parent().unwrap());
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.kairo.desktop</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
+        exe.display()
+    );
+    fs::write(path, plist).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn set_autostart(enable: bool) -> bool {
+    let Ok(home) = std::env::var("HOME") else { return false };
+    let path = PathBuf::from(home).join(".config/autostart/kairo.desktop");
+    if !enable {
+        return fs::remove_file(path).is_ok();
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let _ = fs::create_dir_all(path.parent().unwrap());
+    let desktop = format!(
+        "[Desktop Entry]\nType=Application\nName=Kairo\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+        exe.display()
+    );
+    fs::write(path, desktop).is_ok()
+}
+
+#[cfg(target_os = "windows")]
 fn is_context_menu_enabled() -> bool {
     let mut cmd = Command::new("reg");
     cmd.args(["query", r"HKCU\Software\Classes\*\shell\KairoSend"]);
-    #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+#[cfg(not(target_os = "windows"))]
+fn is_context_menu_enabled() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn set_context_menu(enable: bool) -> bool {
     if !enable {
         let mut del = Command::new("reg");
         del.args(["delete", r"HKCU\Software\Classes\*\shell\KairoSend", "/f"]);
-        #[cfg(target_os = "windows")]
         del.creation_flags(CREATE_NO_WINDOW);
         return del.output().map(|o| o.status.success()).unwrap_or(false);
     }
@@ -661,7 +1495,6 @@ fn set_context_menu(enable: bool) -> bool {
             "Send to Phone (Kairo)",
             "/f",
         ]);
-        #[cfg(target_os = "windows")]
         c.creation_flags(CREATE_NO_WINDOW);
         c.output().map(|o| o.status.success()).unwrap_or(false)
     };
@@ -678,11 +1511,15 @@ fn set_context_menu(enable: bool) -> bool {
             &cmd_val,
             "/f",
         ]);
-        #[cfg(target_os = "windows")]
         c.creation_flags(CREATE_NO_WINDOW);
         c.output().map(|o| o.status.success()).unwrap_or(false)
     };
     label_ok && cmd_ok
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_context_menu(_enable: bool) -> bool {
+    false
 }
 
 fn main() -> wry::Result<()> {
@@ -692,12 +1529,37 @@ fn main() -> wry::Result<()> {
         return Ok(());
     }
     #[cfg(target_os = "windows")]
-    if args.len() >= 2 && (args[1] == "--capture-frame" || args[1] == "--capture-stream") {
-        let max_w = args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(960);
-        let qual = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(52);
-        let iv_ms = args.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(140);
-        win_capture::run_capture_cli(args[1] == "--capture-stream", max_w, qual, iv_ms);
-        return Ok(());
+    if args.len() >= 2 {
+        match args[1].as_str() {
+            "--list-monitors" => {
+                win_capture::run_list_monitors_cli();
+                return Ok(());
+            }
+            "--capture-frame" | "--capture-stream" => {
+                let max_w = args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(960);
+                let qual = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(52);
+                let iv_ms = args.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(50);
+                let mon_idx = args.get(5).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                win_capture::run_capture_cli(
+                    args[1] == "--capture-stream",
+                    max_w,
+                    qual,
+                    iv_ms,
+                    mon_idx,
+                );
+                return Ok(());
+            }
+            "--capture-audio-stream" => {
+                win_audio::run_audio_loopback_cli();
+                return Ok(());
+            }
+            "--annotate-overlay" => {
+                let mon_idx = args.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                win_annotate::run_overlay_cli(mon_idx);
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
     let mut host_child = start_local_host_if_needed();
@@ -707,19 +1569,22 @@ fn main() -> wry::Result<()> {
 
     let tray_menu = Menu::new();
     let item_open = MenuItem::new("Open Kairo", true, None);
-    let item_autostart = CheckMenuItem::new("Start with Windows", true, is_autostart_enabled(), None);
+    let item_autostart = CheckMenuItem::new("Start with System", true, is_autostart_enabled(), None);
     let item_ctx = CheckMenuItem::new(
         "Explorer Right-Click: Send to Phone",
-        true,
+        cfg!(target_os = "windows"),
         is_context_menu_enabled(),
         None,
     );
-    let item_fw = MenuItem::new("Allow LAN in Windows Firewall", true, None);
+    let item_fw = MenuItem::new("Allow LAN in Windows Firewall", cfg!(target_os = "windows"), None);
     let item_quit = MenuItem::new("Quit", true, None);
     let _ = tray_menu.append(&item_open);
     let _ = tray_menu.append(&item_autostart);
-    let _ = tray_menu.append(&item_ctx);
-    let _ = tray_menu.append(&item_fw);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = tray_menu.append(&item_ctx);
+        let _ = tray_menu.append(&item_fw);
+    }
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
     let _ = tray_menu.append(&item_quit);
 

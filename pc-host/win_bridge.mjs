@@ -89,6 +89,23 @@ while ($true) {
       $pt = New-Object MintuInput+POINT
       [MintuInput]::GetCursorPos([ref]$pt) | Out-Null
       [MintuInput]::SetCursorPos($pt.X + $dx, $pt.Y + $dy) | Out-Null
+    } elseif ($cmd -eq 'ABSPX' -and $parts.Length -ge 3) {
+      [MintuInput]::SetCursorPos([int]$parts[1], [int]$parts[2]) | Out-Null
+    } elseif ($cmd -eq 'ABSPXLC' -and $parts.Length -ge 3) {
+      [MintuInput]::SetCursorPos([int]$parts[1], [int]$parts[2]) | Out-Null
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'ABSPXRC' -and $parts.Length -ge 3) {
+      [MintuInput]::SetCursorPos([int]$parts[1], [int]$parts[2]) | Out-Null
+      [MintuInput]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($cmd -eq 'ABSPXDC' -and $parts.Length -ge 3) {
+      [MintuInput]::SetCursorPos([int]$parts[1], [int]$parts[2]) | Out-Null
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 40
+      [MintuInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [MintuInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     } elseif ($cmd -eq 'ABS' -and $parts.Length -ge 3) {
       $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
       $nx = [Math]::Max(0, [Math]::Min(10000, [int]$parts[1])) / 10000.0
@@ -195,39 +212,115 @@ export function sendMouseClick(button = "left") {
   return true;
 }
 
-export function sendNormalizedMouseMove(xPct, yPct) {
+export function sendNormalizedMouseMove(xPct, yPct, monitorBounds = null) {
   const helper = ensureInputHelper();
   if (!helper) return false;
-  const x = Math.max(0, Math.min(10000, Math.round((Number(xPct) || 0) * 10000)));
-  const y = Math.max(0, Math.min(10000, Math.round((Number(yPct) || 0) * 10000)));
+  const nx = Math.max(0, Math.min(1, Number(xPct) || 0));
+  const ny = Math.max(0, Math.min(1, Number(yPct) || 0));
+  if (monitorBounds && monitorBounds.width > 0 && monitorBounds.height > 0) {
+    const px = Math.round(monitorBounds.x + monitorBounds.width * nx);
+    const py = Math.round(monitorBounds.y + monitorBounds.height * ny);
+    helper.stdin.write(`ABSPX|${px}|${py}\n`);
+    return true;
+  }
+  const x = Math.round(nx * 10000);
+  const y = Math.round(ny * 10000);
   helper.stdin.write(`ABS|${x}|${y}\n`);
   return true;
 }
 
-export function sendNormalizedMouseClick(xPct, yPct, button = "left") {
+export function sendNormalizedMouseClick(xPct, yPct, button = "left", monitorBounds = null) {
   const helper = ensureInputHelper();
   if (!helper) return false;
-  const x = Math.max(0, Math.min(10000, Math.round((Number(xPct) || 0) * 10000)));
-  const y = Math.max(0, Math.min(10000, Math.round((Number(yPct) || 0) * 10000)));
+  const nx = Math.max(0, Math.min(1, Number(xPct) || 0));
+  const ny = Math.max(0, Math.min(1, Number(yPct) || 0));
+  if (monitorBounds && monitorBounds.width > 0 && monitorBounds.height > 0) {
+    const px = Math.round(monitorBounds.x + monitorBounds.width * nx);
+    const py = Math.round(monitorBounds.y + monitorBounds.height * ny);
+    const cmd = button === "right" ? "ABSPXRC" : button === "double" ? "ABSPXDC" : "ABSPXLC";
+    helper.stdin.write(`${cmd}|${px}|${py}\n`);
+    return true;
+  }
+  const x = Math.round(nx * 10000);
+  const y = Math.round(ny * 10000);
   const cmd = button === "right" ? "ABSRC" : button === "double" ? "ABSDC" : "ABSLC";
   helper.stdin.write(`${cmd}|${x}|${y}\n`);
   return true;
 }
 
 let screenStreamProc = null;
+let audioStreamProc = null;
+let annotateOverlayProc = null;
+let annotateMonitorIdx = -1;
+let cachedMonitors = [{ index: 0, name: "Monitor 1 (Primary)", x: 0, y: 0, width: 1920, height: 1080, primary: true }];
 
-/** Starts a native Win32 GDI+ screen-capture stream (~7-8 FPS, zero PowerShell/AMSI) for AnyDesk-style Remote Desktop. */
-export function startScreenStream(onFrame, { maxWidth = 854, quality = 48, intervalMs = 140 } = {}) {
+export function listPcMonitors() {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32") {
+      resolve(cachedMonitors);
+      return;
+    }
+    const kairoExe = findKairoExe();
+    if (!kairoExe) {
+      resolve(cachedMonitors);
+      return;
+    }
+    execFile(kairoExe, ["--list-monitors"], { timeout: 2500, windowsHide: true }, (err, stdout) => {
+      if (!err && stdout) {
+        try {
+          const parsed = JSON.parse(String(stdout).trim());
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            cachedMonitors = parsed;
+          }
+        } catch {}
+      }
+      resolve(cachedMonitors);
+    });
+  });
+}
+
+export function getCachedMonitor(index = 0) {
+  return cachedMonitors[index] || cachedMonitors[0] || null;
+}
+
+/** Starts a native Win32 GDI+ high-FPS screen-capture stream (up to 30 FPS, multi-monitor, delta skip). */
+export function startScreenStream(
+  onFrame,
+  { maxWidth = 960, quality = 50, intervalMs = 50, monitorIndex = 0 } = {}
+) {
   stopScreenStream();
-  if (process.platform !== "win32") return false;
-  const w = Math.max(480, Math.min(1440, Math.round(maxWidth)));
+  const w = Math.max(480, Math.min(1600, Math.round(maxWidth)));
   const q = Math.max(30, Math.min(85, Math.round(quality)));
-  const delay = Math.max(80, Math.min(1000, Math.round(intervalMs)));
+  const delay = Math.max(33, Math.min(1000, Math.round(intervalMs)));
+  const monIdx = Math.max(0, Math.min(8, Math.round(monitorIndex)));
+
+  if (process.platform !== "win32") {
+    // Cross-platform fallback for macOS (screencapture) & Linux (scrot/grim)
+    let alive = true;
+    const tmpFile = path.join(os.tmpdir(), `kairo-frame-${process.pid}.jpg`);
+    const tick = () => {
+      if (!alive) return;
+      const bin = process.platform === "darwin" ? "screencapture" : "scrot";
+      const args = process.platform === "darwin" ? ["-x", "-t", "jpg", tmpFile] : ["-o", "-q", String(q), tmpFile];
+      execFile(bin, args, { timeout: 2000 }, (err) => {
+        if (!err && alive) {
+          try {
+            const b64 = fs.readFileSync(tmpFile).toString("base64");
+            if (b64.length > 100 && typeof onFrame === "function") onFrame(b64);
+          } catch {}
+        }
+        if (alive) setTimeout(tick, Math.max(120, delay));
+      });
+    };
+    tick();
+    screenStreamProc = { killed: false, kill: () => { alive = false; } };
+    return true;
+  }
 
   const kairoExe = findKairoExe();
   let child;
   if (kairoExe) {
-    child = spawn(kairoExe, ["--capture-stream", String(w), String(q), String(delay)], {
+    child = spawn(kairoExe, ["--capture-stream", String(w), String(q), String(delay), String(monIdx)], {
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
     });
@@ -287,6 +380,101 @@ while ($true) {
     if (screenStreamProc === child) screenStreamProc = null;
   });
   return true;
+}
+
+export function startPcAudioStream(onPcmB64) {
+  stopPcAudioStream();
+  if (process.platform !== "win32") return false;
+  const kairoExe = findKairoExe();
+  if (!kairoExe) return false;
+  const child = spawn(kairoExe, ["--capture-audio-stream"], {
+    stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  audioStreamProc = child;
+  let lineBuf = "";
+  child.stdout.on("data", (chunk) => {
+    lineBuf += chunk.toString("ascii");
+    let idx;
+    while ((idx = lineBuf.indexOf("\n")) !== -1) {
+      const line = lineBuf.slice(0, idx).trim();
+      lineBuf = lineBuf.slice(idx + 1);
+      if (line.length > 40 && typeof onPcmB64 === "function") {
+        onPcmB64(line);
+      }
+    }
+  });
+  child.on("exit", () => {
+    if (audioStreamProc === child) audioStreamProc = null;
+  });
+  return true;
+}
+
+export function stopPcAudioStream() {
+  if (audioStreamProc && !audioStreamProc.killed) {
+    try { audioStreamProc.kill(); } catch {}
+    audioStreamProc = null;
+  }
+}
+
+function ensureAnnotationOverlay(monitorIndex = 0) {
+  if (process.platform !== "win32") return null;
+  const idx = Math.max(0, Math.min(8, Math.round(monitorIndex)));
+  if (annotateOverlayProc && !annotateOverlayProc.killed && annotateOverlayProc.stdin?.writable && annotateMonitorIdx === idx) {
+    return annotateOverlayProc;
+  }
+  stopAnnotationOverlay();
+  const kairoExe = findKairoExe();
+  if (!kairoExe) return null;
+  const child = spawn(kairoExe, ["--annotate-overlay", String(idx)], {
+    stdio: ["pipe", "ignore", "ignore"],
+    windowsHide: true,
+  });
+  annotateOverlayProc = child;
+  annotateMonitorIdx = idx;
+  child.on("exit", () => {
+    if (annotateOverlayProc === child) {
+      annotateOverlayProc = null;
+      annotateMonitorIdx = -1;
+    }
+  });
+  return child;
+}
+
+export function sendAnnotationStroke(color = "#EF4444", points = [], monitorIndex = 0) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  const proc = ensureAnnotationOverlay(monitorIndex);
+  if (!proc) return false;
+  const cleanColor = /^#[0-9a-fA-F]{6}$/.test(String(color)) ? String(color) : "#EF4444";
+  const serialized = points
+    .slice(0, 120)
+    .map((p) => `${Math.max(0, Math.min(1, Number(p.x) || 0)).toFixed(4)},${Math.max(0, Math.min(1, Number(p.y) || 0)).toFixed(4)}`)
+    .join(";");
+  try {
+    proc.stdin.write(`STROKE|${cleanColor}|${serialized}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearAnnotations() {
+  if (annotateOverlayProc && !annotateOverlayProc.killed && annotateOverlayProc.stdin?.writable) {
+    try {
+      annotateOverlayProc.stdin.write("CLEAR\n");
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+export function stopAnnotationOverlay() {
+  if (annotateOverlayProc && !annotateOverlayProc.killed) {
+    try { annotateOverlayProc.stdin?.write("QUIT\n"); } catch {}
+    try { annotateOverlayProc.kill(); } catch {}
+    annotateOverlayProc = null;
+    annotateMonitorIdx = -1;
+  }
 }
 
 export function stopScreenStream() {

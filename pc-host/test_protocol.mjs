@@ -120,7 +120,7 @@ test("Mintu Connect Host: security auth, rate limit, Find PC/Phone, bidirectiona
     // 1. Dashboard + local offline fonts + security headers
     const dashResp = await fetch(`http://127.0.0.1:${info.httpPort}/`);
     assert.equal(dashResp.status, 200);
-    assert.equal(dashResp.headers.get("x-frame-options"), "DENY");
+    assert.equal(dashResp.headers.get("x-frame-options"), "SAMEORIGIN");
     assert.equal(dashResp.headers.get("x-content-type-options"), "nosniff");
     const dashHtml = await dashResp.text();
     assert.ok(dashHtml.includes("424242"));
@@ -381,6 +381,7 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
       placeholder: "",
       title: "",
       disabled: true,
+      style: {},
       _attrs: { "data-pin": "482916" },
       _classes: classes,
       classList: {
@@ -428,6 +429,9 @@ test("Dashboard UI: inline script boots without errors and renders Connected SSE
       addEventListener() {},
     },
     window: { addEventListener() {} },
+    navigator: {},
+    setTimeout,
+    clearTimeout,
     EventSource: class {
       constructor(u) {
         this.url = u;
@@ -533,6 +537,100 @@ test("Protocol Rev 6: LAN AES-256-GCM encryption, AnyDesk Remote Desktop & Bidir
       headers: { "x-guest-pin": gCreate.pin },
     })).json();
     assert.equal(gState.lastClipboard, "Hello from iPhone Safari");
+  } finally {
+    await host.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Protocol Rev 7: Multi-Monitor, High-FPS Config, Auto-Sync, Previewer, Phone Mkdir/Rename & Audio", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-rev7-"));
+  const host = createMintuConnectHost({
+    wsPort: 0,
+    httpPort: 0,
+    udpPort: null,
+    pin: "271828",
+    dropDir: tmpDir,
+    configPath: null,
+    enableSystemBridge: false,
+  });
+  const info = await host.start();
+  try {
+    const client = await connectWs(info.wsPort);
+    client.sendJson({ v: 1, type: "pair_req", payload: { pin: "271828", device_name: "Pixel 9" } });
+    const ack = await client.nextJson();
+    assert.equal(ack.payload.ok, true);
+    const token = ack.payload.session_token;
+    const pcDevId = ack.payload.device_id;
+    const recvDec = async () => {
+      const m = await client.nextJson();
+      return m.type === "lan_enc" ? decryptEnvelope(token, pcDevId, m) : m;
+    };
+    const sendEnc = (type, payload) => {
+      const env = encryptEnvelope(token, pcDevId, { v: 1, type, payload });
+      client.sendJson({ type: "lan_enc", iv: env.iv, ct: env.ct });
+    };
+    // Drain initial 3 requests
+    await recvDec();
+    await recvDec();
+    await recvDec();
+
+    // 1. Multi-Monitor + High-FPS Remote Config
+    sendEnc("pc_remote_config", { monitor_index: 1, fps: 30, quality: 60 });
+    const monMsg = await recvDec();
+    assert.equal(monMsg.type, "pc_monitors");
+    assert.equal(host.state.remoteStreamConfig.fps, 30);
+    assert.equal(host.state.remoteStreamConfig.monitorIndex, 1);
+
+    // 2. Bidirectional Audio: PC Audio Start & Phone Mic Chunk
+    sendEnc("pc_audio_start", {});
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.state.pcAudioActive, true);
+    sendEnc("mic_audio_chunk", { pcm_b64: Buffer.alloc(64).toString("base64"), rms: 0.42 });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.state.micActive, true);
+    assert.ok(host.state.micLevel > 0.4);
+
+    // 3. Instant In-App File Previewer (local + phone RAM cache)
+    fs.writeFileSync(path.join(tmpDir, "notes.md"), "# Kairo Preview Test", "utf8");
+    const locPrev = await fetch(`http://127.0.0.1:${info.httpPort}/api/preview-local?name=notes.md`);
+    assert.equal(locPrev.status, 200);
+    assert.equal(await locPrev.text(), "# Kairo Preview Test");
+
+    sendEnc("phone_preview_data", {
+      path: "Download/hello.txt",
+      name: "hello.txt",
+      data_b64: Buffer.from("Phone Preview OK", "utf8").toString("base64"),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const phPrev = await fetch(`http://127.0.0.1:${info.httpPort}/api/phone-preview-blob`);
+    assert.equal(phPrev.status, 200);
+    assert.equal(await phPrev.text(), "Phone Preview OK");
+
+    // 4. Auto-Sync Folder Upload + Download over LAN HTTP
+    const syncUp = await fetch(`http://127.0.0.1:${info.httpPort}/sync-upload`, {
+      method: "POST",
+      headers: { "x-mintu-token": token, "x-file-name": "sync-doc.txt" },
+      body: Buffer.from("Synced from Phone", "utf8"),
+    });
+    assert.equal(syncUp.status, 200);
+    const syncDown = await fetch(`http://127.0.0.1:${info.httpPort}/sync-file/sync-doc.txt`, {
+      headers: { "x-mintu-token": token },
+    });
+    assert.equal(syncDown.status, 200);
+    assert.equal(await syncDown.text(), "Synced from Phone");
+
+    // 5. Direct Phone Storage Mkdir & Rename dispatch
+    await fetch(`http://127.0.0.1:${info.httpPort}/api/phone-mkdir`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir: "Download", name: "WorkDocs" }),
+    });
+    const mkMsg = await recvDec();
+    assert.equal(mkMsg.type, "phone_mkdir_req");
+    assert.equal(mkMsg.payload.name, "WorkDocs");
+
+    client.close();
   } finally {
     await host.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 {
   "name": "kairo-pc-host",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
